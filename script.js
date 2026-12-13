@@ -1,3 +1,14 @@
+// ===== Cloud settings: paste your own two values between the quotes =====
+const SUPABASE_URL = "https://vvcbtryjkggbbaagftew.supabase.co";          // e.g. https://abcdxyz.supabase.co
+const SUPABASE_KEY = "sb_publishable_kXu9daOHiclnKdjNFwv9EQ_1aeVRe_0";      // starts with sb_publishable_  (NEVER the secret key)
+// =========================================================================
+
+const cloudConfigured = SUPABASE_URL.indexOf("https://") === 0 && SUPABASE_KEY.indexOf("PASTE") !== 0 &&
+                        typeof supabase !== "undefined";
+const sb = cloudConfigured ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+let isAdmin = false;
+const readOnly = () => cloudConfigured && !isAdmin;
+
 const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 let data = JSON.parse(localStorage.getItem("timetableData")) || {};
@@ -17,7 +28,7 @@ const lunch = () => data.settings.lunch;
 const fieldOf = { teachers: "teacher", subjects: "subject", rooms: "room", sections: "section" };
 const message = document.getElementById("message");
 
-function save() { localStorage.setItem("timetableData", JSON.stringify(data)); }
+function save() { if (readOnly()) return; localStorage.setItem("timetableData", JSON.stringify(data)); }
 
 function say(text, ok) {
   message.textContent = text;
@@ -32,6 +43,7 @@ function colorFor(subject) {
 
 // ---------- Navigation ----------
 function showPage(name) {
+  if (readOnly() && (name === "data" || name === "generate")) name = "view";
   document.querySelectorAll(".page").forEach(p => p.classList.add("hidden"));
   document.getElementById("page-" + name).classList.remove("hidden");
   document.querySelectorAll(".tabs button").forEach(b => b.classList.remove("active"));
@@ -599,4 +611,133 @@ function refresh() {
   renderWorkload();
 }
 
-showPage("data");
+// ---------- Auto-trim white margins around the banner and logo ----------
+function trimImage(img) {
+  try {
+    const c = document.createElement("canvas");
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    const ctx = c.getContext("2d");
+    ctx.drawImage(img, 0, 0);
+    const d = ctx.getImageData(0, 0, c.width, c.height).data;
+
+    let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;
+    for (let y = 0; y < c.height; y++) {
+      for (let x = 0; x < c.width; x++) {
+        const i = (y * c.width + x) * 4;
+        if (d[i + 3] > 20 && (d[i] < 235 || d[i + 1] < 235 || d[i + 2] < 235)) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+      }
+    }
+    if (x1 < x0 || y1 < y0) return;
+
+    const pad = 4;
+    x0 = Math.max(0, x0 - pad);
+    y0 = Math.max(0, y0 - pad);
+    x1 = Math.min(c.width - 1, x1 + pad);
+    y1 = Math.min(c.height - 1, y1 + pad);
+
+    const out = document.createElement("canvas");
+    out.width = x1 - x0 + 1;
+    out.height = y1 - y0 + 1;
+    out.getContext("2d").drawImage(c, x0, y0, out.width, out.height, 0, 0, out.width, out.height);
+    img.src = out.toDataURL("image/png");
+  } catch (e) { /* if the browser blocks it, keep the original image */ }
+}
+
+document.querySelectorAll(".banner img, .emblem, .print-head img").forEach(function (img) {
+  function run() {
+    if (img.dataset.trimmed || !img.naturalWidth) return;
+    img.dataset.trimmed = "1";
+    trimImage(img);
+  }
+  if (img.complete) run(); else img.addEventListener("load", run);
+});
+
+// ---------- Admin login and cloud (Supabase) ----------
+function applyRole() {
+  const ro = readOnly();
+  document.body.classList.toggle("readonly", ro);
+  document.getElementById("nav-data").style.display = ro ? "none" : "";
+  document.getElementById("nav-generate").style.display = ro ? "none" : "";
+  document.getElementById("nav-admin").style.display = cloudConfigured ? "" : "none";
+  document.getElementById("toolbar").style.display = ro ? "none" : "";
+  document.getElementById("login-box").classList.toggle("hidden", isAdmin);
+  document.getElementById("admin-tools").classList.toggle("hidden", !isAdmin);
+  document.getElementById("admin-status").textContent = isAdmin
+    ? "You are logged in as admin. Publish your timetable to show it to everyone."
+    : "Only the admin can edit. Everyone else sees the published timetable.";
+  document.getElementById("save-note").textContent = !cloudConfigured ? "● Saved on this device"
+    : (isAdmin ? "● Admin mode · publish to update the cloud" : "● Live from cloud · read-only");
+}
+
+async function fetchCloud() {
+  const res = await sb.from("timetable_state").select("data, updated_at").eq("id", 1).maybeSingle();
+  if (res.error) throw res.error;
+  return res.data;
+}
+
+async function showPublished() {
+  try {
+    const row = await fetchCloud();
+    if (row && row.data) { data = row.data; fixData(); refresh(); }
+    else say("The timetable has not been published yet.", false);
+  } catch (e) {
+    say("Could not load the timetable: " + (e.message || e), false);
+  }
+}
+
+async function adminLogin() {
+  const email = document.getElementById("admin-email").value.trim();
+  const password = document.getElementById("admin-pass").value;
+  if (!email || !password) { say("Enter your admin email and password.", false); return; }
+  const res = await sb.auth.signInWithPassword({ email: email, password: password });
+  if (res.error) { say("Login failed: " + res.error.message, false); return; }
+  isAdmin = true;
+  document.getElementById("admin-pass").value = "";
+  applyRole();
+  showPage("admin");
+  say("Logged in. You can now edit and publish.", true);
+}
+
+async function adminLogout() {
+  await sb.auth.signOut();
+  isAdmin = false;
+  applyRole();
+  showPage("view");
+  await showPublished();
+}
+
+async function publishCloud() {
+  const res = await sb.from("timetable_state").upsert({ id: 1, data: data, updated_at: new Date().toISOString() });
+  if (res.error) say("Could not publish: " + res.error.message, false);
+  else say("Published! Everyone who opens the website now sees this timetable.", true);
+}
+
+async function loadCloud() {
+  try {
+    const row = await fetchCloud();
+    if (!row || !row.data) { say("Nothing has been published yet.", false); return; }
+    data = row.data; fixData(); save(); refresh();
+    say("Loaded the published timetable from the cloud.", true);
+  } catch (e) {
+    say("Could not load: " + (e.message || e), false);
+  }
+}
+
+async function startCloud() {
+  try {
+    const s = await sb.auth.getSession();
+    isAdmin = !!(s.data && s.data.session);
+  } catch (e) { isAdmin = false; }
+  applyRole();
+  if (isAdmin) showPage("data");
+  else { showPage("view"); await showPublished(); }
+}
+
+if (cloudConfigured) { applyRole(); showPage("view"); startCloud(); }
+else { applyRole(); showPage("data"); }

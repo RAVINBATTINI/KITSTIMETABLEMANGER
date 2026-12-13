@@ -15,15 +15,15 @@ body { margin: 0; background: var(--sky); color: var(--text); font-family: var(-
 .hidden { display: none; }
 
 /* ---------- Banner and brand ---------- */
-.banner { background: white; text-align: center; padding: 6px 8px; }
+.banner { background: white; text-align: center; padding: 8px 8px 0; line-height: 0; }
 .banner img { display: block; margin: 0 auto; width: 100%; max-width: 1000px; height: auto; }
-.banner-text { display: none; padding: 8px; }
+.banner-text { display: none; padding: 8px; line-height: 1.4; }
 .banner-text h2 { margin: 0; color: var(--blue); }
 .banner-text p { margin: 3px 0; font-size: 14px; }
 
-.brandbar { background: white; display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-top: 1px solid #e3e8ee; }
-.emblem { height: 84px; width: auto; }
-.app-title { font-size: 26px; font-weight: 700; }
+.brandbar { background: white; display: flex; align-items: center; gap: 16px; padding: 8px 20px 12px; }
+.emblem { height: 110px; width: auto; }
+.app-title { font-size: 30px; font-weight: 700; }
 .app-sub { font-family: var(--mono); font-size: 11px; letter-spacing: 0.04em; color: var(--blue); }
 
 /* ---------- Tabs ---------- */
@@ -129,3 +129,7 @@ footer p { margin: 8px 0 0; font-size: 14px; color: #c5d3e3; }
   th { background: #cfe0ee; color: black; }
   * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
+
+/* ---------- Admin / read-only mode ---------- */
+.readonly .edit-only, .readonly .del { display: none !important; }
+#admin-email, #admin-pass { min-width: 220px; }

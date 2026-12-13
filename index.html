@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Source+Serif+4:wght@400;600;700&display=swap">
   <link rel="stylesheet" href="style.css">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.9"></script>
 </head>
 <body>
 
@@ -35,9 +36,10 @@
     <button id="nav-generate" onclick="showPage('generate')"><span>02</span> Generate</button>
     <button id="nav-view" onclick="showPage('view')"><span>03</span> View</button>
     <button id="nav-export" onclick="showPage('export')"><span>04</span> Export</button>
+    <button id="nav-admin" onclick="showPage('admin')"><span>05</span> Admin</button>
   </nav>
 
-  <div class="toolbar">
+  <div class="toolbar" id="toolbar">
     <button class="ghost" onclick="loadSample()">Load Sample Data</button>
     <button class="ghost" onclick="clearData()">Clear Data</button>
   </div>
@@ -162,8 +164,8 @@
         <h3 id="screen-title"></h3>
         <div class="table-wrap"><table id="timetable"></table></div>
 
-        <h3 class="no-print">Add a class manually</h3>
-        <div class="form no-print">
+        <h3 class="no-print edit-only">Add a class manually</h3>
+        <div class="form no-print edit-only">
           <select id="sel-sections"></select>
           <select id="sel-subjects"></select>
           <select id="sel-teachers"></select>
@@ -188,7 +190,7 @@
           <button class="btn-blue" onclick="exportExcel()">Download Excel (all sections)</button>
           <button class="btn-blue" onclick="exportView()">Export current view (CSV)</button>
         </div>
-        <div class="form">
+        <div class="form edit-only">
           <button class="btn-gray" onclick="downloadBackup()">Download backup</button>
           <label class="file-btn gray">Restore backup
             <input type="file" accept=".json" onchange="restoreBackup(event)" hidden>
@@ -198,12 +200,37 @@
         <div id="workload"></div>
       </div>
     </section>
+    <!-- 05 ADMIN -->
+    <section id="page-admin" class="page hidden">
+      <div class="sheet">
+        <div class="eyebrow">05 / ADMIN</div>
+        <h1>Admin login</h1>
+        <p class="lead" id="admin-status"></p>
+
+        <div id="login-box">
+          <div class="form">
+            <input id="admin-email" type="email" placeholder="Admin email">
+            <input id="admin-pass" type="password" placeholder="Password" onkeydown="if(event.key==='Enter')adminLogin()">
+            <button onclick="adminLogin()">Login</button>
+          </div>
+        </div>
+
+        <div id="admin-tools" class="hidden">
+          <div class="form">
+            <button class="btn-green" onclick="publishCloud()">Publish to cloud</button>
+            <button class="btn-blue" onclick="loadCloud()">Load from cloud</button>
+            <button class="btn-gray" onclick="adminLogout()">Logout</button>
+          </div>
+          <p class="hint">Publish makes your current timetable visible to everyone who opens the website.</p>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer>
     <b>Kamala Institute of Technology &amp; Science (KITS)</b>
     <p>UGC Autonomous Institution · Singapur, Huzurabad, Karimnagar, Telangana – 505468</p>
-    <p>KITS Timetable Planner · ● Saved on this device</p>
+    <p>KITS Timetable Planner · <span id="save-note">● Saved on this device</span></p>
   </footer>
 
   <script src="script.js"></script>
