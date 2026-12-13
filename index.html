@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>KITS Timetable Planner</title>
+  <link rel="icon" href="logo.png">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Source+Serif+4:wght@400;600;700&display=swap">
+  <link rel="stylesheet" href="style.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+</head>
+<body>
+
+  <!-- Banner (banner.png). Falls back to text if the image is missing -->
+  <div class="banner">
+    <img src="banner.png" alt="Kamala Institute of Technology & Science"
+         onerror="this.style.display='none';this.nextElementSibling.style.display='block'">
+    <div class="banner-text">
+      <h2>KAMALA Institute of Technology &amp; Science</h2>
+      <p>(UGC Autonomous Institution)</p>
+      <p>Singapur, Huzurabad, Karimnagar, Telangana – 505468</p>
+    </div>
+  </div>
+
+  <div class="brandbar">
+    <img src="logo.png" class="emblem" alt="" onerror="this.style.display='none'">
+    <div>
+      <div class="app-title">KITS Timetable Planner</div>
+      <div class="app-sub">KAMALA INSTITUTE OF TECHNOLOGY &amp; SCIENCE</div>
+    </div>
+  </div>
+
+  <nav class="tabs">
+    <button id="nav-data" onclick="showPage('data')"><span>01</span> Data Entry</button>
+    <button id="nav-generate" onclick="showPage('generate')"><span>02</span> Generate</button>
+    <button id="nav-view" onclick="showPage('view')"><span>03</span> View</button>
+    <button id="nav-export" onclick="showPage('export')"><span>04</span> Export</button>
+  </nav>
+
+  <div class="toolbar">
+    <button class="ghost" onclick="loadSample()">Load Sample Data</button>
+    <button class="ghost" onclick="clearData()">Clear Data</button>
+  </div>
+
+  <p id="message"></p>
+
+  <main>
+    <!-- 01 DATA ENTRY -->
+    <section id="page-data" class="page">
+      <div class="sheet">
+        <div class="eyebrow">01 / WORKSPACE SETUP</div>
+        <h1>Data entry</h1>
+        <p class="lead">Enter the sections, subjects, faculty and rooms of Kamala Institute of Technology &amp; Science.</p>
+        <span class="chip" id="chip"></span>
+
+        <div class="grid4">
+          <div class="mini-card">
+            <div class="mc-title">Sections</div>
+            <div class="mc-count"><b id="cnt-sections">0</b> to schedule</div>
+            <div class="mc-add"><input id="in-sections" placeholder="e.g. CSE-A"><button onclick="addItem('sections')">Add</button></div>
+            <ul id="list-sections"></ul>
+          </div>
+          <div class="mini-card">
+            <div class="mc-title">Subjects</div>
+            <div class="mc-count"><b id="cnt-subjects">0</b> in curriculum</div>
+            <div class="mc-add"><input id="in-subjects" placeholder="e.g. Maths"><button onclick="addItem('subjects')">Add</button></div>
+            <ul id="list-subjects"></ul>
+          </div>
+          <div class="mini-card">
+            <div class="mc-title">Faculty</div>
+            <div class="mc-count"><b id="cnt-teachers">0</b> teaching</div>
+            <div class="mc-add"><input id="in-teachers" placeholder="e.g. Ravikumar"><button onclick="addItem('teachers')">Add</button></div>
+            <ul id="list-teachers"></ul>
+          </div>
+          <div class="mini-card">
+            <div class="mc-title">Rooms</div>
+            <div class="mc-count"><b id="cnt-rooms">0</b> classrooms &amp; labs</div>
+            <div class="mc-add"><input id="in-rooms" placeholder="e.g. Room 101"><button onclick="addItem('rooms')">Add</button></div>
+            <ul id="list-rooms"></ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="sheet">
+        <div class="eyebrow">TIMETABLE SETTINGS</div>
+        <div class="two">
+          <label>Periods per day
+            <input id="set-periods" type="number" min="1" max="10">
+            <small>Excluding lunch</small>
+          </label>
+          <label>Lunch after period
+            <input id="set-lunch" type="number" min="0" max="9">
+            <small>0 = no lunch. Lab blocks cannot cross lunch</small>
+          </label>
+        </div>
+        <div class="info" id="slot-info"></div>
+        <button onclick="saveSettings()">Save settings →</button>
+      </div>
+
+      <div class="sheet">
+        <div class="eyebrow">UPLOAD FROM EXCEL</div>
+        <p class="lead">Columns: Section, Subject, Teacher, Room, Periods per Week, Type (Theory or Lab).</p>
+        <div class="form">
+          <button class="btn-blue" onclick="downloadTemplate()">Download blank template</button>
+          <label class="file-btn">Upload Excel
+            <input type="file" accept=".xlsx,.xls,.csv" onchange="importFile(event)" hidden>
+          </label>
+        </div>
+      </div>
+
+      <div class="sheet">
+        <div class="eyebrow">TEACHING ASSIGNMENTS</div>
+        <div class="form">
+          <select id="req-sections"></select>
+          <select id="req-subjects"></select>
+          <select id="req-teachers"></select>
+          <select id="req-rooms"></select>
+          <input id="req-count" type="number" min="1" max="10" placeholder="Periods per week">
+          <select id="req-type"><option>Theory</option><option>Lab</option></select>
+          <button onclick="addRequirement()">Add</button>
+        </div>
+        <div class="table-wrap"><table id="req-table"></table></div>
+        <p class="hint">A Lab is placed as continuous 2-period blocks, so its periods must be even.</p>
+      </div>
+
+      <button class="next" onclick="showPage('generate')">Continue to generation →</button>
+    </section>
+
+    <!-- 02 GENERATE -->
+    <section id="page-generate" class="page hidden">
+      <div class="sheet">
+        <div class="eyebrow">02 / BUILD YOUR SCHEDULE</div>
+        <h1>Generate timetable</h1>
+        <p class="lead">Check the KITS data, then schedule all sections together.</p>
+        <div class="checks-head"><h2>Pre-generation checks</h2><span id="issue-count"></span></div>
+        <div id="checks"></div>
+        <button class="gen-btn" onclick="generate()">Generate timetable</button>
+      </div>
+    </section>
+
+    <!-- 03 VIEW -->
+    <section id="page-view" class="page hidden">
+      <div class="sheet wide">
+        <div class="eyebrow">03 / REVIEW</div>
+        <h1>Timetable</h1>
+
+        <div class="print-head">
+          <img src="banner.png" alt="" onerror="this.style.display='none'">
+          <p id="print-title"></p>
+        </div>
+
+        <div class="form">
+          <b>View by</b>
+          <select id="view-mode">
+            <option value="sections">Section</option>
+            <option value="teachers">Faculty</option>
+            <option value="rooms">Room</option>
+          </select>
+          <select id="view-item"></select>
+        </div>
+
+        <h3 id="screen-title"></h3>
+        <div class="table-wrap"><table id="timetable"></table></div>
+
+        <h3 class="no-print">Add a class manually</h3>
+        <div class="form no-print">
+          <select id="sel-sections"></select>
+          <select id="sel-subjects"></select>
+          <select id="sel-teachers"></select>
+          <select id="sel-rooms"></select>
+          <select id="day">
+            <option>Mon</option><option>Tue</option><option>Wed</option>
+            <option>Thu</option><option>Fri</option><option>Sat</option>
+          </select>
+          <select id="period"></select>
+          <button onclick="addClass()">Add Class</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04 EXPORT -->
+    <section id="page-export" class="page hidden">
+      <div class="sheet">
+        <div class="eyebrow">04 / EXPORT</div>
+        <h1>Export</h1>
+        <div class="form">
+          <button class="btn-green" onclick="printTimetable()">Print / PDF</button>
+          <button class="btn-blue" onclick="exportExcel()">Download Excel (all sections)</button>
+          <button class="btn-blue" onclick="exportView()">Export current view (CSV)</button>
+        </div>
+        <div class="form">
+          <button class="btn-gray" onclick="downloadBackup()">Download backup</button>
+          <label class="file-btn gray">Restore backup
+            <input type="file" accept=".json" onchange="restoreBackup(event)" hidden>
+          </label>
+        </div>
+        <h3>Faculty workload</h3>
+        <div id="workload"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <b>Kamala Institute of Technology &amp; Science (KITS)</b>
+    <p>UGC Autonomous Institution · Singapur, Huzurabad, Karimnagar, Telangana – 505468</p>
+    <p>KITS Timetable Planner · ● Saved on this device</p>
+  </footer>
+
+  <script src="script.js"></script>
+</body>
+</html>

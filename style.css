@@ -1,0 +1,131 @@
+/* ===== KITS colours (taken from the Lovable site) ===== */
+:root {
+  --blue: #005599;
+  --navy: #0c2c53;
+  --sky: #e8f3fb;
+  --edge: #b8d4ea;
+  --text: #1c2733;
+  --muted: #5b6b7b;
+  --serif: "Source Serif 4", Georgia, serif;
+  --mono: "IBM Plex Mono", Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--sky); color: var(--text); font-family: var(--serif); }
+.hidden { display: none; }
+
+/* ---------- Banner and brand ---------- */
+.banner { background: white; text-align: center; padding: 6px 8px; }
+.banner img { display: block; margin: 0 auto; width: 100%; max-width: 1000px; height: auto; }
+.banner-text { display: none; padding: 8px; }
+.banner-text h2 { margin: 0; color: var(--blue); }
+.banner-text p { margin: 3px 0; font-size: 14px; }
+
+.brandbar { background: white; display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-top: 1px solid #e3e8ee; }
+.emblem { height: 84px; width: auto; }
+.app-title { font-size: 26px; font-weight: 700; }
+.app-sub { font-family: var(--mono); font-size: 11px; letter-spacing: 0.04em; color: var(--blue); }
+
+/* ---------- Tabs ---------- */
+.tabs { background: var(--blue); display: flex; flex-wrap: wrap; padding: 0 10px; }
+.tabs button {
+  background: none; color: rgba(255, 255, 255, 0.75); border: none; border-bottom: 3px solid transparent;
+  border-radius: 0; padding: 14px 16px; font-family: var(--serif); font-size: 16px; cursor: pointer;
+}
+.tabs button span { font-family: var(--mono); font-size: 12px; margin-right: 4px; }
+.tabs button.active { color: white; font-weight: 600; border-bottom-color: white; }
+
+.toolbar { background: var(--blue); padding: 8px 14px 12px; display: flex; gap: 10px; flex-wrap: wrap; }
+.ghost { background: rgba(255, 255, 255, 0.08); color: white; border: 1px solid rgba(255, 255, 255, 0.55); }
+
+#message { min-height: 22px; margin: 10px 16px 0; font-weight: 700; text-align: center; }
+
+/* ---------- Page layout ---------- */
+main { max-width: 900px; margin: 0 auto; padding: 14px; }
+.sheet { background: white; border: 1px solid var(--edge); border-radius: 6px; padding: 22px; margin-bottom: 16px; }
+.sheet.wide { overflow: hidden; }
+.eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em; color: var(--blue); margin-bottom: 14px; }
+h1 { font-size: 34px; margin: 0 0 10px; }
+h2, h3 { margin: 18px 0 10px; }
+.lead { color: #3d4b5a; line-height: 1.5; }
+.hint { color: var(--muted); font-size: 14px; }
+.chip { display: inline-block; font-family: var(--mono); font-size: 12px; border: 1px solid var(--edge); border-radius: 4px; padding: 4px 10px; margin-bottom: 16px; }
+
+/* ---------- Data entry cards ---------- */
+.grid4 { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--edge); }
+.mini-card { padding: 16px; border: 1px solid var(--edge); margin: -1px 0 0 -1px; }
+.mc-title { font-weight: 600; margin-bottom: 8px; }
+.mc-count { color: var(--muted); font-size: 14px; margin-bottom: 8px; }
+.mc-count b { font-size: 34px; color: var(--text); margin-right: 6px; }
+.mc-add { display: flex; gap: 6px; }
+.mc-add input { flex: 1; min-width: 0; }
+.mini-card ul { list-style: none; padding: 0; margin: 8px 0 0; max-height: 150px; overflow-y: auto; }
+.mini-card li { display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid #eef2f6; font-size: 15px; }
+
+/* ---------- Settings ---------- */
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 14px; }
+.two label { font-weight: 600; display: block; }
+.two input { width: 100%; margin: 8px 0 4px; }
+.two small { display: block; color: var(--muted); font-weight: 400; }
+.info { background: #e3f0fa; border: 1px solid var(--edge); padding: 14px; margin-bottom: 14px; line-height: 1.6; }
+
+/* ---------- Controls ---------- */
+input, select, button { padding: 10px 12px; border: 1px solid #b5c4d3; border-radius: 4px; font-size: 15px; font-family: var(--serif); }
+button { background: var(--blue); color: white; border: none; cursor: pointer; }
+button:hover, .file-btn:hover { filter: brightness(1.15); }
+.btn-blue { background: #0b6aa8; }
+.btn-green { background: #15803d; }
+.btn-gray { background: #5b6b7b; }
+.next { background: white; color: var(--text); border: 1px solid var(--text); padding: 12px 18px; }
+.gen-btn { background: #ea580c; font-weight: 700; padding: 14px 22px; margin-top: 16px; }
+.file-btn { background: #0d7a73; color: white; padding: 10px 14px; border-radius: 4px; cursor: pointer; display: inline-block; font-size: 15px; }
+.file-btn.gray { background: #5b6b7b; }
+.form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+
+/* ---------- Checks ---------- */
+.checks-head { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid var(--text); }
+.checks-head h2 { margin: 0 0 8px; font-size: 24px; }
+#issue-count { font-family: var(--mono); font-size: 13px; }
+.check { display: flex; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--edge); }
+.check .mark { width: 24px; height: 24px; border: 2px solid #7a8794; border-radius: 50%; text-align: center; line-height: 20px; font-size: 14px; flex-shrink: 0; }
+.check.ok .mark { background: #15803d; border-color: #15803d; color: white; }
+.check b { display: block; }
+.check small { color: var(--muted); font-size: 14px; }
+
+/* ---------- Tables ---------- */
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 700px; background: white; }
+th, td { border: 1px solid var(--edge); padding: 8px; height: 62px; text-align: center; }
+th { background: var(--blue); color: white; }
+#req-table, .mini { min-width: 0; }
+#req-table td, .mini td { height: 38px; }
+.cell b { display: block; }
+.cell small { display: block; color: #475569; font-size: 12px; }
+.lunch { background: #fde68a; color: #92400e; font-weight: 700; width: 46px; }
+.del { background: none; color: #dc2626; padding: 0; font-size: 12px; }
+
+.print-head { display: none; }
+
+/* ---------- Footer ---------- */
+footer { background: var(--navy); color: white; padding: 26px 20px; margin-top: 30px; }
+footer p { margin: 8px 0 0; font-size: 14px; color: #c5d3e3; }
+
+/* ---------- Mobile ---------- */
+@media (max-width: 600px) {
+  h1 { font-size: 28px; }
+  .two { grid-template-columns: 1fr; }
+  .tabs button { padding: 12px 10px; font-size: 14px; }
+}
+
+/* ---------- Print ---------- */
+@page { size: landscape; margin: 12mm; }
+@media print {
+  .banner, .brandbar, .tabs, .toolbar, footer, #message, .no-print, .form, .eyebrow, h1, #screen-title, .del { display: none !important; }
+  body, .sheet { background: white; border: none; padding: 0; }
+  main { max-width: none; padding: 0; }
+  .print-head { display: block; text-align: center; margin-bottom: 10px; }
+  .print-head img { max-height: 90px; max-width: 100%; }
+  .print-head p { font-weight: 700; font-size: 18px; margin: 6px 0; }
+  th { background: #cfe0ee; color: black; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}
