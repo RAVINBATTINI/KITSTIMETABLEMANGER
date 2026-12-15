@@ -37,6 +37,7 @@
     <button id="nav-view" onclick="showPage('view')"><span>03</span> View</button>
     <button id="nav-export" onclick="showPage('export')"><span>04</span> Export</button>
     <button id="nav-admin" onclick="showPage('admin')"><span>05</span> Admin</button>
+    <button id="nav-submissions" onclick="showPage('submissions')"><span>06</span> Submissions</button>
   </nav>
 
   <div class="toolbar" id="toolbar">
@@ -200,6 +201,44 @@
         <div id="workload"></div>
       </div>
     </section>
+    <!-- 06 DEPARTMENT SUBMISSIONS -->
+    <section id="page-submissions" class="page hidden">
+      <div class="sheet wide">
+        <div class="eyebrow">06 / DEPARTMENT SUBMISSIONS</div>
+        <h1>Department submissions</h1>
+        <p class="lead">Every department uploads one Excel workbook for each academic year. You can see all departments, but only your own department's buttons work (the administrator can use all of them).</p>
+        <p id="portal-setup-note" class="hint hidden">The cloud is not set up yet. Put your Supabase URL and key in script.js, then reload this page.</p>
+
+        <div id="portal-auth" class="portal-panel">
+          <h2>Sign in</h2>
+          <div class="form"><input id="portal-email" type="email" placeholder="College email"><input id="portal-password" type="password" placeholder="Password"><button onclick="portalLogin()">Sign in</button></div>
+          <p class="hint">Logins are created by the college administrator in Supabase Authentication.</p>
+        </div>
+
+        <div id="portal-user" class="hidden">
+          <div class="portal-toolbar"><div><b id="portal-user-label"></b><div class="hint" id="portal-role-label"></div></div><button class="btn-gray" onclick="portalLogout()">Sign out</button></div>
+
+          <div id="portal-admin-panel" class="hidden">
+            <h2>College submission status</h2>
+            <div class="portal-stats">
+              <div class="portal-stat"><b id="portal-accepted">0</b><span>Accepted</span></div>
+              <div class="portal-stat"><b id="portal-pending">0</b><span>Pending review</span></div>
+              <div class="portal-stat"><b id="portal-required">0</b><span>Required</span></div>
+              <div class="portal-stat"><b id="portal-missing">0</b><span>Not submitted</span></div>
+            </div>
+            <div id="portal-generation-lock" class="portal-lock"></div>
+            <button class="gen-btn" onclick="portalBuild()">Build timetable from accepted files</button>
+          </div>
+
+          <label class="portal-note-row">Note for the administrator with your next upload (optional)
+            <input id="portal-note" placeholder="e.g. Semester 1 data, updated lab timings"></label>
+          <div id="portal-feedback" role="status"></div>
+          <div id="portal-grid" class="dept-grid"></div>
+          <div id="portal-viewer" class="portal-panel hidden"></div>
+        </div>
+        <input id="portal-file" type="file" accept=".xlsx,.xls" hidden>
+      </div>
+    </section>
     <!-- 05 ADMIN -->
     <section id="page-admin" class="page hidden">
       <div class="sheet">
@@ -234,5 +273,6 @@
   </footer>
 
   <script src="script.js"></script>
+  <script src="portal.js"></script>
 </body>
 </html>
