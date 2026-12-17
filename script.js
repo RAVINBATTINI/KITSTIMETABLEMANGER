@@ -7,6 +7,7 @@ const cloudConfigured = SUPABASE_URL.indexOf("https://") === 0 && SUPABASE_KEY.i
                         typeof supabase !== "undefined";
 const sb = cloudConfigured ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
 let isAdmin = false;
+let kitsRole = null;          // 'college_admin', 'department_staff' or null (not signed in)
 const readOnly = () => cloudConfigured && !isAdmin;
 
 const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -51,84 +52,33 @@ function colorFor(subject) {
 }
 
 // ---------- Navigation ----------
+function toggleSidebar() { document.getElementById("sidebar").classList.toggle("open"); document.getElementById("side-shade").classList.toggle("show"); }
+function closeSidebar() { const s = document.getElementById("sidebar"); if (s) s.classList.remove("open"); const h = document.getElementById("side-shade"); if (h) h.classList.remove("show"); }
+
 function showPage(name) {
-  if (readOnly() && (name === "data" || name === "generate")) name = "view";
+  if (readOnly() && (name === "generate" || name === "adminsubs")) name = "view";
+  if (isAdmin && name === "submissions") name = "adminsubs";
   document.querySelectorAll(".page").forEach(p => p.classList.add("hidden"));
   document.getElementById("page-" + name).classList.remove("hidden");
-  document.querySelectorAll(".tabs button").forEach(b => b.classList.remove("active"));
-  document.getElementById("nav-" + name).classList.add("active");
+  document.querySelectorAll(".side-nav button").forEach(b => b.classList.remove("active"));
+  const navBtn = document.getElementById("nav-" + name);
+  if (navBtn) navBtn.classList.add("active");
+  closeSidebar();
   say("", false);
-  if (name === "data") {
-    document.getElementById("set-periods").value = periods();
-    document.getElementById("set-lunch").value = lunch();
-  }
   refresh();
+  if (typeof portalOnShow === "function") portalOnShow(name);
   window.scrollTo(0, 0);
 }
 
-// ---------- Settings ----------
-function saveSettings() {
-  const p = Number(document.getElementById("set-periods").value);
-  const l = Number(document.getElementById("set-lunch").value);
-  if (!(p >= 1 && p <= 10)) { say("Periods per day must be between 1 and 10.", false); return; }
-  if (!(l >= 0 && l < p)) { say("Lunch must be 0 (none) or after a period before the last one.", false); return; }
-
-  const changed = p !== periods() || l !== lunch();
-  data.settings = { periods: p, lunch: l };
-  if (changed) data.classes = [];
-  save();
-  refresh();
-  say(changed ? "Settings saved. Please generate the timetable again." : "Settings saved.", true);
-}
-
-// ---------- Lists ----------
-function addItem(type) {
-  const input = document.getElementById("in-" + type);
-  const value = input.value.trim();
-  if (value === "") { say("Please type a name first.", false); return; }
-  if (data[type].some(x => x.toLowerCase() === value.toLowerCase())) { say(value + " already exists.", false); return; }
-  say("", false);
-  data[type].push(value);
-  input.value = "";
-  save();
-  refresh();
-}
-
-function removeItem(type, index) {
-  const name = data[type][index];
-  const field = fieldOf[type];
-  if (data.classes.some(c => c[field] === name) || data.requirements.some(r => r[field] === name)) {
-    say(name + " is used in the timetable or assignments. Remove those first.", false);
-    return;
-  }
-  say("", false);
-  data[type].splice(index, 1);
-  save();
-  refresh();
-}
-
-function renderData() {
-  Object.keys(fieldOf).forEach(function (type) {
-    document.getElementById("cnt-" + type).textContent = data[type].length;
-    document.getElementById("list-" + type).innerHTML = data[type]
-      .map((n, i) => `<li>${n}<button class="del" onclick="removeItem('${type}', ${i})">x</button></li>`).join("");
-  });
-  const slots = days.length * periods();
-  document.getElementById("chip").textContent = days.length + " days · " + periods() + " periods";
-  document.getElementById("slot-info").innerHTML =
-    "<b>" + slots + " teaching slots per section / week</b><br>" + days.length + " days × " + periods() +
-    " periods · " + (lunch() > 0 ? "Lunch after P" + lunch() : "No lunch break");
-}
-
+// ---------- Drop-downs for the manual "Add a class" form ----------
 function fillDropdowns() {
   Object.keys(fieldOf).forEach(function (type) {
-    ["sel-", "req-"].forEach(function (prefix) {
-      const select = document.getElementById(prefix + type);
-      const old = select.value;
-      if (data[type].length === 0) { select.innerHTML = `<option value="">No ${type} yet</option>`; return; }
-      select.innerHTML = data[type].map(n => `<option>${n}</option>`).join("");
-      if (data[type].includes(old)) select.value = old;
-    });
+    const select = document.getElementById("sel-" + type);
+    if (!select) return;
+    const old = select.value;
+    if (data[type].length === 0) { select.innerHTML = `<option value="">No ${type} yet</option>`; return; }
+    select.innerHTML = data[type].map(n => `<option>${n}</option>`).join("");
+    if (data[type].includes(old)) select.value = old;
   });
   const pSel = document.getElementById("period");
   const oldP = pSel.value;
@@ -136,45 +86,6 @@ function fillDropdowns() {
   for (let i = 0; i < periods(); i++) opts += `<option value="${i}">Period ${i + 1}</option>`;
   pSel.innerHTML = opts;
   if (oldP !== "" && Number(oldP) < periods()) pSel.value = oldP;
-}
-
-// ---------- Assignments (requirements) ----------
-function addRequirement() {
-  const section = document.getElementById("req-sections").value;
-  const subject = document.getElementById("req-subjects").value;
-  const teacher = document.getElementById("req-teachers").value;
-  const room = document.getElementById("req-rooms").value;
-  const count = Number(document.getElementById("req-count").value);
-  const type = document.getElementById("req-type").value;
-
-  if (!section || !subject || !teacher || !room) { say("Add a section, subject, faculty and room first.", false); return; }
-  if (!count || count < 1 || count > 10) { say("Enter periods per week between 1 and 10.", false); return; }
-  if (type === "Lab" && count % 2 !== 0) { say("Lab periods must be even (2-period blocks).", false); return; }
-  if (data.requirements.some(r => r.section === section && r.subject === subject && r.type === type)) {
-    say(subject + " (" + type + ") is already added for " + section + ".", false);
-    return;
-  }
-  say("", false);
-  data.requirements.push({ section, subject, teacher, room, count, type });
-  document.getElementById("req-count").value = "";
-  save();
-  refresh();
-}
-
-function removeRequirement(index) {
-  data.requirements.splice(index, 1);
-  save();
-  refresh();
-}
-
-function renderRequirements() {
-  let html = "<tr><th>Section</th><th>Subject</th><th>Faculty</th><th>Room</th><th>Periods</th><th>Type</th><th></th></tr>";
-  data.requirements.forEach(function (r, i) {
-    html += `<tr><td>${r.section}</td><td>${r.subject}</td><td>${teachersOf(r).join(", ")}</td><td>${r.room}</td>
-             <td>${r.count}</td><td>${r.type || "Theory"}</td>
-             <td><button class="del" onclick="removeRequirement(${i})">Delete</button></td></tr>`;
-  });
-  document.getElementById("req-table").innerHTML = html;
 }
 
 // ---------- Pre-generation checks ----------
@@ -206,7 +117,8 @@ function getChecks() {
   return [
     { ok: data.sections.length > 0 && data.subjects.length > 0 && data.teachers.length > 0,
       title: "College data",
-      detail: data.sections.length + " sections · " + data.subjects.length + " subjects · " + data.teachers.length + " faculty" },
+      detail: data.sections.length ? data.sections.length + " sections · " + data.subjects.length + " subjects · " + data.teachers.length + " faculty"
+        : "No data loaded yet. Accept the department submissions, then use Build on the Submitted Data page." },
     { ok: data.requirements.length > 0,
       title: "Teaching assignments",
       detail: data.requirements.length + " section–subject assignments" },
@@ -305,18 +217,42 @@ function generate() {
     });
   }
 
-  function score(r, day, p) {
+  // Free periods between a person's first and last class of a day ("gaps"); lunch is not a period.
+  function gapsOf(list) {
+    if (list.length < 2) return 0;
+    let lo = Infinity, hi = -Infinity;
+    list.forEach(x => { if (x < lo) lo = x; if (x > hi) hi = x; });
+    return (hi - lo + 1) - list.length;
+  }
+  function gapDelta(existing, p, len) {
+    const merged = existing.slice();
+    for (let k = 0; k < len; k++) merged.push(p + k);
+    return gapsOf(merged) - gapsOf(existing);
+  }
+
+  // Lower is better. Hard rules (clashes, lunch, labs, mandatory faculty rules) are checked before this;
+  // this only ranks the allowed slots: spread a section's classes evenly over the days, fill the
+  // morning first, keep each day continuous (no free period between classes), never repeat a subject on one day.
+  function score(r, day, p, len) {
     const ts = teachersOf(r);
     const same = data.classes.filter(c => c.section === r.section && c.day === day && c.subject === r.subject).length;
-    const today = data.classes.filter(c => c.section === r.section && c.day === day).length;
-    const usage = data.classes.filter(c => c.section === r.section && c.period === p).length;
-    const teacherToday = ts.length ? data.classes.filter(c => c.day === day && teachersOf(c).some(t => ts.indexOf(t) >= 0)).length : 0;
-    let extra = 0;
+    let cost = same * 100;
     if (r.type === "Activity") {
-      if (r.prefDays && r.prefDays.length && r.prefDays.indexOf(day) < 0) extra += 60;
-      if (r.prefPeriods && r.prefPeriods.length && r.prefPeriods.indexOf(p + 1) < 0) extra += 60;
+      if (r.prefDays && r.prefDays.length && r.prefDays.indexOf(day) < 0) cost += 60;
+      if (r.prefPeriods && r.prefPeriods.length && r.prefPeriods.indexOf(p + 1) < 0) cost += 60;
+      return cost + Math.random();
     }
-    return same * 100 + today * 10 + usage * 3 + teacherToday * 4 + extra + Math.random();
+    const mine = data.classes.filter(c => c.section === r.section && c.day === day && !c.activity).map(c => c.period);
+    cost += mine.length * 20;                             // even spread over the days
+    cost += gapDelta(mine, p, len) * 30;                  // no free period inside a day
+    if (mine.length === 0) cost += p * 8;                 // a day starts at the first periods
+    cost += p * 3;                                        // fill the morning periods first
+    ts.forEach(function (t) {                             // faculty: fewer free periods between their classes
+      const theirs = data.classes.filter(c => c.day === day && teachersOf(c).indexOf(t) >= 0).map(c => c.period);
+      cost += theirs.length * 2;
+      if (theirs.length) cost += gapDelta(theirs, p, len) * 4;
+    });
+    return cost + Math.random();
   }
 
   function place(i) {
@@ -334,7 +270,7 @@ function generate() {
         if (!free) continue;
         const pc = prefCheck(r, day, p, len);
         if (pc.hard) continue;                                 // mandatory faculty rule
-        options.push({ day: day, p: p, s: score(r, day, p) + pc.soft * 40 });
+        options.push({ day: day, p: p, s: score(r, day, p, len) + pc.soft * 40 });
       }
     });
     options.sort((a, b) => a.s - b.s);
@@ -411,18 +347,144 @@ function renderTable() {
       const found = data.classes.find(c => matchesItem(c, field, item) && c.day === day && c.period === p);
       if (found) {
         const d = describe(found, mode);
-        html += `<td class="cell" style="background:${colorFor(found.subject)}"><b>${d[0]}</b><small>${d[1]}</small><small>${d[2]}</small>`;
+        const canDrag = mode === "sections" && !readOnly() && !found.lab;
+        html += `<td class="cell${canDrag ? " draggable" : ""}" data-day="${day}" data-p="${p}"${canDrag ? ' draggable="true"' : ""}${found.lab ? ' title="Lab blocks are moved by generating again"' : ""} style="background:${colorFor(found.subject)}"><b>${d[0]}</b><small>${d[1]}</small><small>${d[2]}</small>`;
         if (mode === "sections") html += `<button class="del" onclick="removeClass('${day}', ${p})">Delete</button>`;
         html += "</td>";
       } else {
-        html += "<td></td>";
+        html += `<td class="slot" data-day="${day}" data-p="${p}"></td>`;
       }
       if (p + 1 === L) html += `<td class="lunch">L</td>`;
     }
     html += "</tr>";
   });
   document.getElementById("timetable").innerHTML = html;
+  renderScorecard();
 }
+
+// ---------- Optimisation scorecard (0-100) ----------
+function gapsOf(list) {
+  if (list.length < 2) return 0;
+  let lo = Infinity, hi = -Infinity;
+  list.forEach(x => { if (x < lo) lo = x; if (x > hi) hi = x; });
+  return (hi - lo + 1) - list.length;
+}
+function computeScorecard() {
+  const classes = data.classes;
+  if (!classes.length || !data.sections.length) return null;
+  const P = periods(), slots = days.length * P;
+  let secGaps = 0, lateStart = 0, activeDays = 0, stdSum = 0;
+  data.sections.forEach(function (sec) {
+    const counts = [];
+    days.forEach(function (d) {
+      const ps = classes.filter(c => c.section === sec && c.day === d && !c.activity).map(c => c.period);
+      counts.push(ps.length);
+      if (ps.length) { activeDays++; if (Math.min.apply(null, ps) > 0) lateStart++; secGaps += gapsOf(ps); }
+    });
+    const mean = counts.reduce((a, b) => a + b, 0) / counts.length;
+    stdSum += Math.sqrt(counts.reduce((a, c) => a + (c - mean) * (c - mean), 0) / counts.length);
+  });
+  let facGaps = 0, busy = 0;
+  const load = [];
+  data.teachers.forEach(function (t) {
+    const mine = classes.filter(c => teachersOf(c).indexOf(t) >= 0);
+    if (!mine.length) return;
+    busy++; load.push(mine.length);
+    days.forEach(d => { facGaps += gapsOf(mine.filter(c => c.day === d).map(c => c.period)); });
+  });
+  const roomSlots = {};
+  classes.forEach(c => { if (c.room) roomSlots[c.room + "|" + c.day + "|" + c.period] = 1; });
+  const roomsUsed = {};
+  classes.forEach(c => { if (c.room) roomsUsed[c.room] = 1; });
+  const nRooms = Object.keys(roomsUsed).length;
+  const n = data.sections.length;
+  const pen = {
+    gaps: Math.min(40, secGaps / n * 4),
+    faculty: Math.min(20, facGaps / Math.max(1, busy) * 2),
+    balance: Math.min(25, stdSum / n * 12),
+    start: Math.min(15, lateStart / n * 3)
+  };
+  return {
+    score: Math.round(100 - pen.gaps - pen.faculty - pen.balance - pen.start),
+    secGaps: secGaps, facGaps: facGaps, lateStart: lateStart, activeDays: activeDays, std: stdSum / n,
+    roomUse: nRooms ? Math.round(Object.keys(roomSlots).length / (nRooms * slots) * 100) : 0,
+    loadMin: load.length ? Math.min.apply(null, load) : 0, loadMax: load.length ? Math.max.apply(null, load) : 0, pen: pen
+  };
+}
+function renderScorecard() {
+  const box = document.getElementById("scorecard");
+  if (!box) return;
+  const r = computeScorecard();
+  if (!r) { box.innerHTML = ""; return; }
+  const cls = r.score >= 80 ? "good" : (r.score >= 60 ? "fair" : "poor");
+  box.innerHTML = `<div class="score-main ${cls}"><b>${r.score}</b><span>/ 100<br>Timetable quality</span></div>
+    <div class="score-grid">
+      <div><b>${r.secGaps}</b><span>free periods inside student days</span></div>
+      <div><b>${r.facGaps}</b><span>free periods inside faculty days</span></div>
+      <div><b>${r.std.toFixed(2)}</b><span>day-to-day spread (lower is more even)</span></div>
+      <div><b>${r.lateStart}/${r.activeDays}</b><span>days not starting at P1</span></div>
+      <div><b>${r.roomUse}%</b><span>room utilisation</span></div>
+      <div><b>${r.loadMin}–${r.loadMax}</b><span>faculty periods per week (min–max)</span></div>
+    </div>`;
+}
+
+// ---------- Drag and drop: move or swap a class with live clash checks ----------
+function moveClass(section, fd, fp, td, tp) {
+  if (fd === td && fp === tp) return;
+  const a = data.classes.find(c => c.section === section && c.day === fd && c.period === fp);
+  if (!a) return;
+  if (a.lab) { say("Lab blocks cannot be dragged. Generate again to move them.", false); return; }
+  const b = data.classes.find(c => c.section === section && c.day === td && c.period === tp);
+  if (b && b.lab) { say("That slot belongs to a lab block.", false); return; }
+  const others = data.classes.filter(c => c !== a && c !== b);
+  function problem(cls, day, p) {
+    for (const c of others) {
+      if (c.day !== day || c.period !== p) continue;
+      if (c.section === cls.section) return cls.section + " already has a class then";
+      if (cls.room && c.room === cls.room) return cls.room + " is used by " + c.section + " then";
+      const cs = teachersOf(c), t = teachersOf(cls).find(x => cs.indexOf(x) >= 0);
+      if (t) return t + " is teaching " + c.section + " then";
+    }
+    const saved = data.classes;
+    data.classes = others;
+    const pc = prefCheck({ teachers: teachersOf(cls), teacher: cls.teacher }, day, p, 1);
+    data.classes = saved;
+    if (pc.hard) return "a mandatory rule for " + teachersOf(cls).join(", ") + " would be broken";
+    return null;
+  }
+  let err = problem(a, td, tp);
+  if (!err && b) err = problem(b, fd, fp);
+  if (err) { say("Not moved: " + err + ".", false); return; }
+  a.day = td; a.period = tp;
+  if (b) { b.day = fd; b.period = fp; }
+  save();
+  refresh();
+  say(b ? "Swapped the two classes." : "Class moved.", true);
+}
+(function () {
+  const table = document.getElementById("timetable");
+  let drag = null;
+  table.addEventListener("dragstart", function (e) {
+    const td = e.target.closest("td[data-day]");
+    if (!td || !td.draggable) return;
+    drag = { day: td.getAttribute("data-day"), p: Number(td.getAttribute("data-p")), section: document.getElementById("view-item").value };
+    e.dataTransfer.effectAllowed = "move";
+    try { e.dataTransfer.setData("text/plain", "class"); } catch (x) { /* some browsers need this */ }
+  });
+  table.addEventListener("dragover", function (e) {
+    if (!drag) return;
+    const td = e.target.closest("td[data-day]");
+    if (td) { e.preventDefault(); table.querySelectorAll(".drop-here").forEach(x => x.classList.remove("drop-here")); td.classList.add("drop-here"); }
+  });
+  table.addEventListener("drop", function (e) {
+    const td = e.target.closest("td[data-day]");
+    if (!drag || !td) return;
+    e.preventDefault();
+    const d = drag; drag = null;
+    moveClass(d.section, d.day, d.p, td.getAttribute("data-day"), Number(td.getAttribute("data-p")));
+  });
+  table.addEventListener("dragend", function () { drag = null; table.querySelectorAll(".drop-here").forEach(x => x.classList.remove("drop-here")); });
+})();
 
 document.getElementById("view-mode").addEventListener("change", function () { fillViewItems(); renderTable(); });
 document.getElementById("view-item").addEventListener("change", renderTable);
@@ -554,143 +616,9 @@ function restoreBackup(event) {
   reader.readAsText(file);
 }
 
-// ---------- Excel template and upload ----------
-function downloadTemplate() {
-  const head = ["Section", "Subject", "Teacher", "Room", "Periods per Week", "Type"];
-  if (typeof XLSX === "undefined") {
-    download("timetable-template.csv", head.join(",") + "\n");
-    say("Excel library not loaded, so a CSV template was downloaded instead.", true);
-    return;
-  }
-  const sheet = XLSX.utils.aoa_to_sheet([head]);
-  sheet["!cols"] = [{ wch: 14 }, { wch: 24 }, { wch: 24 }, { wch: 14 }, { wch: 18 }, { wch: 10 }];
-  const help = XLSX.utils.aoa_to_sheet([
-    ["How to fill this template"],
-    ["1. Use the sheet called Requirements. One row for each subject of each section."],
-    ["2. Section, Subject, Teacher and Room are names, for example CSE-A, Maths, Ravikumar, Room 101."],
-    ["3. Periods per Week is a number from 1 to 10."],
-    ["4. Type is Theory or Lab. Labs are placed as continuous 2-period blocks, so Lab periods must be even."],
-    ["5. Do not change the column order. Save the file and upload it in the website."]
-  ]);
-  help["!cols"] = [{ wch: 95 }];
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, sheet, "Requirements");
-  XLSX.utils.book_append_sheet(wb, help, "Instructions");
-  XLSX.writeFile(wb, "timetable-template.xlsx");
-  say("Blank template downloaded. Fill it and upload it.", true);
-}
-
-function addToList(type, value) {
-  if (!data[type].some(x => x.toLowerCase() === value.toLowerCase())) data[type].push(value);
-}
-
-function addRow(section, subject, teacher, room, count, type) {
-  addToList("sections", section);
-  addToList("subjects", subject);
-  addToList("teachers", teacher);
-  addToList("rooms", room);
-  if (data.requirements.some(r => r.section === section && r.subject === subject && r.type === type)) return false;
-  data.requirements.push({ section, subject, teacher, room, count, type });
-  return true;
-}
-
-function cell(row, i) { return row[i] === undefined || row[i] === null ? "" : String(row[i]).trim(); }
-
-function processRows(rows) {
-  const good = [];
-  let skipped = 0;
-
-  rows.forEach(function (r) {
-    const section = cell(r, 0), subject = cell(r, 1), teacher = cell(r, 2), room = cell(r, 3);
-    const count = Math.floor(Number(cell(r, 4)));
-    const type = /^lab/i.test(cell(r, 5)) ? "Lab" : "Theory";
-
-    if (!section && !subject && !teacher && !room) return;
-    if (section.toLowerCase() === "section") return;
-    if (!section || !subject || !teacher || !room || !(count >= 1 && count <= 10) || (type === "Lab" && count % 2 !== 0)) {
-      skipped++;
-      return;
-    }
-    good.push([section, subject, teacher, room, count, type]);
-  });
-
-  if (good.length === 0) { say("No valid rows found. Please fill the Excel template and try again.", false); return; }
-
-  if (data.requirements.length > 0 &&
-      confirm("Replace the existing data with this file?\n\nOK = replace everything\nCancel = add to existing data")) {
-    data.requirements = []; data.classes = [];
-    data.teachers = []; data.subjects = []; data.rooms = []; data.sections = [];
-  }
-
-  good.forEach(r => addRow(r[0], r[1], r[2], r[3], r[4], r[5]));
-  save();
-
-  showPage("generate");
-  generate();
-  if (skipped > 0) message.textContent += "  (" + skipped + " incomplete rows were skipped.)";
-}
-
-function importFile(event) {
-  const file = event.target.files[0];
-  event.target.value = "";
-  if (!file) return;
-
-  const reader = new FileReader();
-  if (file.name.toLowerCase().endsWith(".csv")) {
-    reader.onload = function () { processRows(reader.result.split(/\r?\n/).map(l => l.split(","))); };
-    reader.readAsText(file);
-    return;
-  }
-  if (typeof XLSX === "undefined") {
-    say("Excel reader not loaded. Connect to the internet and refresh, or upload a .csv file.", false);
-    return;
-  }
-  reader.onload = function () {
-    try {
-      const wb = XLSX.read(reader.result, { type: "array" });
-      processRows(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: "" }));
-    } catch (e) {
-      say("Could not read that file. Please use the downloaded template.", false);
-    }
-  };
-  reader.readAsArrayBuffer(file);
-}
-
-// ---------- Sample and clear ----------
-function loadSample() {
-  const rows = [
-    ["CSE-A", "Maths", "Ravikumar", "Room 101", 4, "Theory"],
-    ["CSE-A", "Physics", "Suresh", "Room 101", 3, "Theory"],
-    ["CSE-A", "PPS", "Anitha", "Room 101", 4, "Theory"],
-    ["CSE-A", "English", "Meena", "Room 101", 3, "Theory"],
-    ["CSE-A", "PPS Lab", "Anitha", "Lab 1", 2, "Lab"],
-    ["CSE-B", "Maths", "Ravikumar", "Room 102", 4, "Theory"],
-    ["CSE-B", "Physics", "Suresh", "Room 102", 3, "Theory"],
-    ["CSE-B", "PPS", "Anitha", "Room 102", 4, "Theory"],
-    ["CSE-B", "English", "Meena", "Room 102", 3, "Theory"],
-    ["CSE-B", "PPS Lab", "Anitha", "Lab 1", 2, "Lab"]
-  ];
-  rows.forEach(r => addRow(r[0], r[1], r[2], r[3], r[4], r[5]));
-  save();
-  showPage("generate");
-  generate();
-}
-
-function clearData() {
-  if (!confirm("Clear ALL data (sections, subjects, faculty, rooms, assignments and timetable)?")) return;
-  const settings = data.settings;
-  data = { settings: settings };
-  fixData();
-  save();
-  showPage("data");
-  say("All data cleared.", true);
-}
-
 // ---------- Refresh ----------
 function refresh() {
-  renderData();
   fillDropdowns();
-  renderRequirements();
   renderChecks();
   fillViewItems();
   renderTable();
@@ -747,17 +675,18 @@ document.querySelectorAll(".banner img, .emblem, .print-head img").forEach(funct
 // ---------- Admin login and cloud (Supabase) ----------
 function applyRole() {
   const ro = readOnly();
+  const staff = kitsRole === "department_staff";
   document.body.classList.toggle("readonly", ro);
-  document.getElementById("nav-data").style.display = ro ? "none" : "";
-  document.getElementById("nav-generate").style.display = ro ? "none" : "";
-  document.getElementById("nav-admin").style.display = cloudConfigured ? "" : "none";
-  document.getElementById("toolbar").style.display = ro ? "none" : "";
+  document.getElementById("nav-generate").style.display = isAdmin ? "" : "none";
+  document.getElementById("nav-adminsubs").style.display = isAdmin ? "" : "none";
+  document.getElementById("nav-submissions").style.display = (cloudConfigured && !isAdmin) ? "" : "none";
+  document.getElementById("nav-admin").style.display = (cloudConfigured && !staff) ? "" : "none";
   document.getElementById("login-box").classList.toggle("hidden", isAdmin);
   document.getElementById("admin-tools").classList.toggle("hidden", !isAdmin);
   document.getElementById("admin-status").textContent = isAdmin
-    ? "You are logged in as admin. Publish your timetable to show it to everyone."
-    : "Only the admin can edit. Everyone else sees the published timetable.";
-  document.getElementById("save-note").textContent = !cloudConfigured ? "● Saved on this device"
+    ? "You are logged in as admin. Review department data on the Submitted Data page, then publish the timetable."
+    : "Only the admin can publish. Everyone else sees the published timetable.";
+  document.getElementById("save-note").textContent = !cloudConfigured ? "● Cloud not set up"
     : (isAdmin ? "● Admin mode · publish to update the cloud" : "● Live from cloud · read-only");
 }
 
@@ -779,15 +708,16 @@ async function showPublished() {
 
 // The admin role is decided by the database (user_profiles), never by "someone is logged in".
 async function kitsRefreshRole() {
-  isAdmin = false;
+  isAdmin = false; kitsRole = null;
   if (cloudConfigured) {
     try {
-      const s = await sb.auth.getSession();
-      if (s.data && s.data.session) {
-        const r = await sb.rpc("kits_is_admin");
-        isAdmin = !r.error && r.data === true;
+      const sess = await sb.auth.getSession();
+      if (sess.data && sess.data.session) {
+        const r = await sb.rpc("kits_role");
+        if (!r.error && typeof r.data === "string") kitsRole = r.data;
+        isAdmin = kitsRole === "college_admin";
       }
-    } catch (e) { isAdmin = false; }
+    } catch (e) { isAdmin = false; kitsRole = null; }
   }
   applyRole();
 }
@@ -805,13 +735,13 @@ async function adminLogin() {
     say("This login is not a college administrator. Department staff sign in on the Submissions tab.", false);
     return;
   }
-  showPage("admin");
-  say("Logged in. You can now edit and publish.", true);
+  showPage("adminsubs");
+  say("Logged in as administrator.", true);
 }
 
 async function adminLogout() {
   await sb.auth.signOut();
-  isAdmin = false;
+  isAdmin = false; kitsRole = null;
   applyRole();
   showPage("view");
   await showPublished();
@@ -836,9 +766,9 @@ async function loadCloud() {
 
 async function startCloud() {
   await kitsRefreshRole();
-  if (isAdmin) showPage("data");
+  if (isAdmin) showPage("adminsubs");
   else { showPage("view"); await showPublished(); }
 }
 
 if (cloudConfigured) { applyRole(); showPage("view"); startCloud(); }
-else { applyRole(); showPage("data"); }
+else { applyRole(); showPage("submissions"); }

@@ -1,34 +1,44 @@
-/* KITS department submission portal (v2).
-   Part 1 (top): pure functions to validate a workbook and to merge accepted submissions. No page access.
-   Part 2 (bottom): the Submissions screen. Uses SheetJS (XLSX) and the Supabase client `sb` from script.js. */
+/* KITS department submissions (v4).
+   Part 1 (top): pure functions - read a workbook into an editable model, validate it, merge accepted submissions.
+   Part 2: Faculty page ("Submissions") and Administrator page ("Submitted Data").
+   Uses SheetJS (XLSX) and the Supabase client `sb` from script.js. Faculty are identified by NAME. */
 (function (root) {
   "use strict";
 
   var DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   var RULES = { unavailable: "Unavailable", preferredfree: "Preferred Free", maxperday: "Max Per Day", maxinarow: "Max In A Row" };
+  var TITLES = { dr: 1, mr: 1, mrs: 1, ms: 1, miss: 1, prof: 1, professor: 1, sri: 1, shri: 1, smt: 1, sir: 1, madam: 1, mam: 1 };
 
-  // Expected sheets and columns (the website never guesses: it reads exactly this layout).
+  // Expected sheets and columns. `alias` lists other headings that are accepted for the same column.
   var SPEC = {
     settings: { title: "Settings", req: true, must: ["department", "year", "periods", "lunch"],
       cols: { department: "Department", year: "Year", semester: "Semester", workingDays: "Working Days", periods: "Periods Per Day", lunch: "Lunch After Period" } },
     sections: { title: "Sections", req: true, must: ["name", "room"],
       cols: { name: "Section", strength: "Strength", room: "Classroom", rollFrom: "Roll From", rollTo: "Roll To" } },
-    faculty: { title: "Faculty", req: true, must: ["id", "name"],
-      cols: { id: "Faculty ID", name: "Name", home: "Home Department", min: "Min Hours", max: "Max Hours" } },
-    subjects: { title: "Subjects", req: true, must: ["name", "section", "facultyId", "periods"],
-      cols: { code: "Subject Code", name: "Subject Name", section: "Section", facultyId: "Faculty ID", periods: "Periods Per Week", group: "Same-Time Group" } },
-    labs: { title: "Labs", req: false, must: ["name", "room", "duration", "section", "facultyIds", "hours"],
-      cols: { name: "Lab Name", room: "Room", duration: "Duration Hours", section: "Section", batch: "Batch", rollFrom: "Roll From", rollTo: "Roll To", facultyIds: "Faculty IDs", hours: "Hours Per Week" } },
+    faculty: { title: "Faculty", req: true, must: ["name"],
+      cols: { name: "Name", home: "Home Department", min: "Min Hours", max: "Max Hours" }, alias: { name: ["Faculty Name", "Faculty"] } },
+    subjects: { title: "Subjects", req: true, must: ["name", "section", "faculty", "periods"],
+      cols: { code: "Subject Code", name: "Subject Name", section: "Section", faculty: "Faculty Name", periods: "Periods Per Week", group: "Same-Time Group" },
+      alias: { faculty: ["Faculty", "Faculty ID", "Faculty Names"] } },
+    labs: { title: "Labs", req: false, must: ["name", "room", "duration", "section", "faculty", "hours"],
+      cols: { name: "Lab Name", room: "Room", duration: "Duration Hours", section: "Section", batch: "Batch", rollFrom: "Roll From", rollTo: "Roll To", faculty: "Faculty Names", hours: "Hours Per Week" },
+      alias: { faculty: ["Faculty Name", "Faculty", "Faculty IDs", "Faculty ID"] } },
     activities: { title: "Activities", req: false, must: ["name", "section", "periods"],
       cols: { name: "Activity", section: "Section", periods: "Periods Per Week", days: "Preferred Days", periodPrefs: "Preferred Periods" } },
-    preferences: { title: "Preferences", req: false, must: ["facultyId", "rule"],
-      cols: { facultyId: "Faculty ID", rule: "Rule", day: "Day", period: "Period", priority: "Priority" } }
+    preferences: { title: "Preferences", req: false, must: ["faculty", "rule"],
+      cols: { faculty: "Faculty Name", rule: "Rule", day: "Day", period: "Period", priority: "Priority" }, alias: { faculty: ["Faculty", "Faculty ID"] } }
   };
+  var TABLES = Object.keys(SPEC);
 
   function norm(s) { return String(s == null ? "" : s).toLowerCase().replace(/[^a-z0-9]/g, ""); }
   function str(v) { return v == null ? "" : String(v).trim(); }
   function toInt(v) { var s = str(v); return /^\d+(\.0+)?$/.test(s) ? parseInt(s, 10) : NaN; }
   function splitList(v) { return str(v).split(/[;,]/).map(function (x) { return x.trim(); }).filter(Boolean); }
+  function splitNames(v) { return str(v).split(/[;\n]/).map(function (x) { return x.trim(); }).filter(Boolean); }
+  // Faculty are matched by name: capitals, dots, extra spaces and titles (Dr., Mr., Prof.) are ignored.
+  function nameKey(s) {
+    return String(s == null ? "" : s).toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(function (w) { return w && !TITLES[w]; }).join(" ");
+  }
   function yearOf(v) {
     var s = str(v).toLowerCase(), m = s.match(/\d+/);
     if (m) return Number(m[0]);
@@ -39,172 +49,234 @@
     var d = DAYS.filter(function (x) { return x.toLowerCase() === s.slice(0, 3).toLowerCase(); })[0];
     return d || null;
   }
+  function blankRow(t) { var o = {}; Object.keys(SPEC[t].cols).forEach(function (k) { o[k] = ""; }); return o; }
 
-  // Turn one sheet (array of rows) into objects keyed by our column names.
+  // ---- Workbook -> editable model (every value is text, exactly as typed in the sheet) ----
   function readTable(rows, spec, errors) {
     var body = (rows || []).slice(1).filter(function (r) { return r.some(function (c) { return str(c) !== ""; }); });
     if (!body.length && !spec.req) return [];
     var head = ((rows && rows[0]) || []).map(norm), idx = {}, missing = [];
-    Object.keys(spec.cols).forEach(function (k) { idx[k] = head.indexOf(norm(spec.cols[k])); });
+    Object.keys(spec.cols).forEach(function (k) {
+      var names = [spec.cols[k]].concat((spec.alias && spec.alias[k]) || []);
+      idx[k] = -1;
+      for (var n = 0; n < names.length && idx[k] < 0; n++) idx[k] = head.indexOf(norm(names[n]));
+    });
     spec.must.forEach(function (k) { if (idx[k] < 0) missing.push(spec.cols[k]); });
     if (missing.length) { errors.push(spec.title + ": missing column " + missing.map(function (m) { return '"' + m + '"'; }).join(", ") + ". Use the downloaded blank workbook."); return []; }
     if (!body.length) { errors.push(spec.title + ": the sheet has no rows."); return []; }
-    var out = [];
-    (rows || []).forEach(function (r, i) {
-      if (i === 0 || !r.some(function (c) { return str(c) !== ""; })) return;
-      var o = { _row: i + 1 };
+    return body.map(function (r) {
+      var o = {};
       Object.keys(spec.cols).forEach(function (k) { o[k] = idx[k] >= 0 ? str(r[idx[k]]) : ""; });
-      out.push(o);
+      return o;
     });
-    return out;
   }
 
-  // sheets: { "Sheet name": [[cell, cell...], ...] }.  dept: {name, code}.  year: number.
-  function parseSubmission(sheets, dept, year) {
-    var errors = [], warnings = [], found = {};
+  // sheets: { "Sheet name": [[cell, cell...], ...] }
+  function modelFromSheets(sheets) {
+    var errors = [], found = {}, model = {};
     Object.keys(sheets || {}).forEach(function (n) { found[norm(n)] = sheets[n]; });
-    var t = {};
-    Object.keys(SPEC).forEach(function (k) {
+    TABLES.forEach(function (k) {
       var rows = found[norm(SPEC[k].title)];
-      if (!rows) { if (SPEC[k].req) errors.push('Sheet "' + SPEC[k].title + '" is missing.'); t[k] = []; return; }
-      t[k] = readTable(rows, SPEC[k], errors);
+      if (!rows) { if (SPEC[k].req) errors.push('Sheet "' + SPEC[k].title + '" is missing.'); model[k] = []; return; }
+      model[k] = readTable(rows, SPEC[k], errors);
     });
-    if (errors.length) return { errors: errors, warnings: warnings };
-    function at(sheet, r) { return SPEC[sheet].title + " row " + r._row + ": "; }
+    if (model.settings && model.settings.length > 1) model.settings = model.settings.slice(0, 1);
+    return { model: model, errors: errors };
+  }
 
-    // Settings
-    var st = t.settings[0];
-    if (t.settings.length > 1) warnings.push("Settings: only the first row is used.");
+  // ---- Validate a model. Returns { issues:[{t,i,msg,section}], warnings, payload } (payload only when no issues) ----
+  function live(model, t, ignore) {
+    return (model[t] || []).map(function (r, i) { return { r: r, i: i }; }).filter(function (x) {
+      return Object.keys(x.r).some(function (k) { return (ignore || []).indexOf(k) < 0 && str(x.r[k]) !== ""; });
+    });
+  }
+
+  function validateModel(model, dept, year) {
+    var issues = [], warnings = [];
+    function bad(t, i, msg, section) { issues.push({ t: t, i: i, msg: msg, section: section == null ? null : section }); }
+
+    var st = (model.settings || [])[0];
+    if (!st) { bad("settings", -1, "The Settings row is missing."); return { issues: issues, warnings: warnings, payload: null }; }
     var d1 = norm(st.department);
-    if (d1 !== norm(dept.name) && d1 !== norm(dept.code)) errors.push('Settings: Department is "' + st.department + '" but you are uploading for ' + dept.name + ".");
-    if (yearOf(st.year) !== year) errors.push('Settings: Year is "' + st.year + '" but you are uploading for Year ' + year + ".");
+    if (d1 !== norm(dept.name) && d1 !== norm(dept.code)) bad("settings", 0, 'Department is "' + st.department + '" but you are uploading for ' + dept.name + ".");
+    if (yearOf(st.year) !== year) bad("settings", 0, 'Year is "' + st.year + '" but you are uploading for Year ' + year + ".");
     var P = toInt(st.periods), L = toInt(st.lunch);
-    if (!(P >= 1 && P <= 10)) errors.push("Settings: Periods Per Day must be a number from 1 to 10.");
-    if (!(L >= 0 && L < P)) errors.push("Settings: Lunch After Period must be 0 (no lunch) or a period before the last one.");
-    if (errors.length) return { errors: errors, warnings: warnings };
+    if (!(P >= 1 && P <= 10)) bad("settings", 0, "Periods Per Day must be a number from 1 to 10.");
+    else if (!(L >= 0 && L < P)) bad("settings", 0, "Lunch After Period must be 0 (no lunch) or a period before the last one.");
+    if (issues.length) return { issues: issues, warnings: warnings, payload: null };
     var slots = DAYS.length * P;
 
     // Sections
-    var secMap = {}, sections = [];
-    t.sections.forEach(function (r) {
-      var k = r.name.toUpperCase();
-      if (!r.name) { errors.push(at("sections", r) + "Section name is empty."); return; }
-      if (secMap[k]) { errors.push(at("sections", r) + 'Section "' + r.name + '" is repeated.'); return; }
-      if (!r.room) errors.push(at("sections", r) + "Classroom is empty.");
-      if (r.strength && !(toInt(r.strength) >= 0)) errors.push(at("sections", r) + "Strength must be a number.");
-      secMap[k] = r.name; sections.push({ name: r.name, strength: toInt(r.strength) || 0, room: r.room, rollFrom: r.rollFrom, rollTo: r.rollTo });
+    var secMap = {}, secIdx = {}, sections = [];
+    live(model, "sections").forEach(function (x) {
+      var r = x.r, k = r.name.toUpperCase();
+      if (!r.name) { bad("sections", x.i, "Section name is empty."); return; }
+      if (secMap[k]) { bad("sections", x.i, 'Section "' + r.name + '" is repeated.'); return; }
+      if (!r.room) bad("sections", x.i, "Classroom is empty.", r.name);
+      if (r.strength && !(toInt(r.strength) >= 0)) bad("sections", x.i, "Strength must be a number.", r.name);
+      secMap[k] = r.name; secIdx[k] = x.i;
+      sections.push({ name: r.name, strength: toInt(r.strength) || 0, room: r.room, rollFrom: r.rollFrom, rollTo: r.rollTo });
     });
+    if (!sections.length && !issues.length) bad("sections", -1, "Add at least one section.");
     function sec(v) { return secMap[str(v).toUpperCase()]; }
 
-    // Faculty
-    var facMap = {}, faculty = [];
-    t.faculty.forEach(function (r) {
-      var k = r.id.toUpperCase();
-      if (!r.id || !r.name) { errors.push(at("faculty", r) + "Faculty ID and Name are both needed."); return; }
-      if (facMap[k]) { errors.push(at("faculty", r) + 'Faculty ID "' + r.id + '" is repeated.'); return; }
+    // Faculty (by name)
+    var facMap = {}, facIdx = {}, faculty = [];
+    live(model, "faculty").forEach(function (x) {
+      var r = x.r, k = nameKey(r.name);
+      if (!k) { bad("faculty", x.i, "Name is empty."); return; }
+      if (facMap[k]) { bad("faculty", x.i, 'Faculty "' + r.name + '" is repeated.'); return; }
       var mn = r.min === "" ? null : toInt(r.min), mx = r.max === "" ? null : toInt(r.max);
-      if ((r.min !== "" && isNaN(mn)) || (r.max !== "" && isNaN(mx))) errors.push(at("faculty", r) + "Min Hours and Max Hours must be numbers.");
-      else if (mn != null && mx != null && mn > mx) errors.push(at("faculty", r) + "Min Hours is bigger than Max Hours.");
-      facMap[k] = r.id; faculty.push({ id: r.id, name: r.name, home: r.home, min: mn, max: mx });
+      if ((r.min !== "" && isNaN(mn)) || (r.max !== "" && isNaN(mx))) bad("faculty", x.i, "Min Hours and Max Hours must be numbers.");
+      else if (mn != null && mx != null && mn > mx) bad("faculty", x.i, "Min Hours is bigger than Max Hours.");
+      facMap[k] = r.name; facIdx[k] = x.i; faculty.push({ name: r.name, home: r.home, min: mn, max: mx });
     });
-    function fac(v) { return facMap[str(v).toUpperCase()]; }
+    if (!faculty.length) bad("faculty", -1, "Add at least one faculty member.");
+    function fac(v) { return facMap[nameKey(v)]; }
 
     var secLoad = {}, facLoad = {}, labBlocks = {};
     function addLoad(map, key, n) { map[key] = (map[key] || 0) + n; }
 
     // Subjects
     var subjects = [], seenSub = {};
-    t.subjects.forEach(function (r) {
-      var s = sec(r.section), f = fac(r.facultyId), n = toInt(r.periods);
-      if (!r.name) { errors.push(at("subjects", r) + "Subject Name is empty."); return; }
-      if (!s) { errors.push(at("subjects", r) + 'Section "' + r.section + '" is not in the Sections sheet.'); return; }
-      if (!f) { errors.push(at("subjects", r) + 'Faculty ID "' + r.facultyId + '" is not in the Faculty sheet.'); return; }
-      if (!(n >= 1 && n <= slots)) { errors.push(at("subjects", r) + "Periods Per Week must be a whole number from 1 to " + slots + "."); return; }
+    live(model, "subjects", ["section"]).forEach(function (x) {
+      var r = x.r, s = sec(r.section), f = fac(r.faculty), n = toInt(r.periods);
+      if (!r.name) { bad("subjects", x.i, "Subject Name is empty.", s); return; }
+      if (!s) { bad("subjects", x.i, 'Section "' + r.section + '" is not in the Sections table.'); return; }
+      if (!f) { bad("subjects", x.i, 'Faculty "' + r.faculty + '" is not in the Faculty table. Write the name exactly as in the Faculty sheet.', s); return; }
+      if (!(n >= 1 && n <= slots)) { bad("subjects", x.i, "Periods Per Week must be a whole number from 1 to " + slots + ".", s); return; }
       var key = s + "|" + r.name.toUpperCase();
-      if (seenSub[key]) { errors.push(at("subjects", r) + r.name + " is listed twice for " + s + "."); return; }
+      if (seenSub[key]) { bad("subjects", x.i, r.name + " is listed twice for " + s + ".", s); return; }
       seenSub[key] = 1; addLoad(secLoad, s, n); addLoad(facLoad, f, n);
-      subjects.push({ code: r.code, name: r.name, section: s, facultyId: f, periods: n, group: r.group });
+      subjects.push({ code: r.code, name: r.name, section: s, faculty: f, periods: n, group: r.group });
     });
+    if (!subjects.length && !issues.length) bad("subjects", -1, "Add at least one subject.");
 
     // Labs
     var labs = [], seenLab = {}, fit = L > 0 ? Math.max(L, P - L) : P;
-    t.labs.forEach(function (r) {
-      var s = sec(r.section), dur = toInt(r.duration), hrs = toInt(r.hours), ids = splitList(r.facultyIds), fs = [];
-      if (!r.name || !r.room) { errors.push(at("labs", r) + "Lab Name and Room are both needed."); return; }
-      if (!s) { errors.push(at("labs", r) + 'Section "' + r.section + '" is not in the Sections sheet.'); return; }
-      if (dur !== 2 && dur !== 3) { errors.push(at("labs", r) + "Duration Hours must be 2 or 3."); return; }
-      if (dur > fit) { errors.push(at("labs", r) + "A " + dur + "-hour lab cannot fit before or after lunch with " + P + " periods and lunch after period " + L + "."); return; }
-      if (!(hrs >= dur) || hrs % dur !== 0) { errors.push(at("labs", r) + "Hours Per Week must be a multiple of the duration (" + dur + ")."); return; }
-      if (!ids.length) { errors.push(at("labs", r) + "At least one Faculty ID is needed."); return; }
-      var bad = ids.filter(function (i) { return !fac(i); });
-      if (bad.length) { errors.push(at("labs", r) + "Faculty ID not in the Faculty sheet: " + bad.join(", ") + "."); return; }
-      ids.forEach(function (i) { if (fs.indexOf(fac(i)) < 0) fs.push(fac(i)); });
+    live(model, "labs", ["section"]).forEach(function (x) {
+      var r = x.r, s = sec(r.section), dur = toInt(r.duration), hrs = toInt(r.hours), names = splitNames(r.faculty), fs = [];
+      if (!r.name || !r.room) { bad("labs", x.i, "Lab Name and Room are both needed.", s); return; }
+      if (!s) { bad("labs", x.i, 'Section "' + r.section + '" is not in the Sections table.'); return; }
+      if (dur !== 2 && dur !== 3) { bad("labs", x.i, "Duration Hours must be 2 or 3.", s); return; }
+      if (dur > fit) { bad("labs", x.i, "A " + dur + "-hour lab cannot fit before or after lunch with " + P + " periods and lunch after period " + L + ".", s); return; }
+      if (!(hrs >= dur) || hrs % dur !== 0) { bad("labs", x.i, "Hours Per Week must be a multiple of the duration (" + dur + ").", s); return; }
+      if (!names.length) { bad("labs", x.i, "At least one faculty name is needed (separate several with ;).", s); return; }
+      var unknown = names.filter(function (n) { return !fac(n); });
+      if (unknown.length) { bad("labs", x.i, "Faculty not in the Faculty table: " + unknown.join(", ") + ".", s); return; }
+      names.forEach(function (n) { if (fs.indexOf(fac(n)) < 0) fs.push(fac(n)); });
       var key = s + "|" + r.name.toUpperCase() + "|" + r.batch.toUpperCase();
-      if (seenLab[key]) { errors.push(at("labs", r) + "This lab/batch is listed twice for " + s + "."); return; }
+      if (seenLab[key]) { bad("labs", x.i, "This lab/batch is listed twice for " + s + ".", s); return; }
       seenLab[key] = 1; addLoad(secLoad, s, hrs); addLoad(labBlocks, s, hrs / dur);
       fs.forEach(function (f) { addLoad(facLoad, f, hrs); });
-      labs.push({ name: r.name, room: r.room, duration: dur, section: s, batch: r.batch, rollFrom: r.rollFrom, rollTo: r.rollTo, facultyIds: fs, hours: hrs });
+      labs.push({ name: r.name, room: r.room, duration: dur, section: s, batch: r.batch, rollFrom: r.rollFrom, rollTo: r.rollTo, faculty: fs, hours: hrs });
     });
 
     // Activities
     var activities = [];
-    t.activities.forEach(function (r) {
-      var s = sec(r.section), n = toInt(r.periods), days = [], ps = [], bad = false;
-      if (!r.name) { errors.push(at("activities", r) + "Activity name is empty."); return; }
-      if (!s) { errors.push(at("activities", r) + 'Section "' + r.section + '" is not in the Sections sheet.'); return; }
-      if (!(n >= 1 && n <= 10)) { errors.push(at("activities", r) + "Periods Per Week must be from 1 to 10."); return; }
-      splitList(r.days).forEach(function (d) { var x = dayOf(d); if (x) days.push(x); else bad = true; });
-      splitList(r.periodPrefs).forEach(function (p) { var x = toInt(p); if (x >= 1 && x <= P) ps.push(x); else bad = true; });
-      if (bad) { errors.push(at("activities", r) + "Preferred Days must be Mon-Sat and Preferred Periods must be 1-" + P + ", separated by ;"); return; }
+    live(model, "activities", ["section"]).forEach(function (x) {
+      var r = x.r, s = sec(r.section), n = toInt(r.periods), days = [], ps = [], wrong = false;
+      if (!r.name) { bad("activities", x.i, "Activity name is empty.", s); return; }
+      if (!s) { bad("activities", x.i, 'Section "' + r.section + '" is not in the Sections table.'); return; }
+      if (!(n >= 1 && n <= 10)) { bad("activities", x.i, "Periods Per Week must be from 1 to 10.", s); return; }
+      splitList(r.days).forEach(function (d) { var v = dayOf(d); if (v) days.push(v); else wrong = true; });
+      splitList(r.periodPrefs).forEach(function (p) { var v = toInt(p); if (v >= 1 && v <= P) ps.push(v); else wrong = true; });
+      if (wrong) { bad("activities", x.i, "Preferred Days must be Mon-Sat and Preferred Periods must be 1-" + P + ", separated by ;", s); return; }
       addLoad(secLoad, s, n);
       activities.push({ name: r.name, section: s, periods: n, days: days, periodPrefs: ps });
     });
 
     // Preferences
     var preferences = [];
-    t.preferences.forEach(function (r) {
-      var f = fac(r.facultyId), rule = RULES[norm(r.rule)], pr = norm(r.priority);
-      if (!f) { errors.push(at("preferences", r) + 'Faculty ID "' + r.facultyId + '" is not in the Faculty sheet.'); return; }
-      if (!rule) { errors.push(at("preferences", r) + 'Rule must be Unavailable, Preferred Free, Max Per Day or Max In A Row.'); return; }
+    live(model, "preferences").forEach(function (x) {
+      var r = x.r, f = fac(r.faculty), rule = RULES[norm(r.rule)], pr = norm(r.priority);
+      if (!f) { bad("preferences", x.i, 'Faculty "' + r.faculty + '" is not in the Faculty table.'); return; }
+      if (!rule) { bad("preferences", x.i, "Rule must be Unavailable, Preferred Free, Max Per Day or Max In A Row."); return; }
       var priority = pr === "preferred" ? "Preferred" : (pr === "mandatory" || pr === "" ? (rule === "Preferred Free" ? "Preferred" : "Mandatory") : null);
-      if (!priority) { errors.push(at("preferences", r) + "Priority must be Mandatory or Preferred."); return; }
-      var o = { facultyId: f, rule: rule, day: "", period: 0, limit: 0, priority: priority };
+      if (!priority) { bad("preferences", x.i, "Priority must be Mandatory or Preferred."); return; }
+      var o = { faculty: f, rule: rule, day: "", period: 0, limit: 0, priority: priority };
       if (rule === "Max Per Day" || rule === "Max In A Row") {
         var lim = toInt(r.period);
-        if (!(lim >= 1 && lim <= P)) { errors.push(at("preferences", r) + rule + ": put the limit (1-" + P + ") in the Period column."); return; }
+        if (!(lim >= 1 && lim <= P)) { bad("preferences", x.i, rule + ": put the limit (1-" + P + ") in the Period column."); return; }
         o.limit = lim;
       } else {
         var dd = dayOf(r.day), pp = r.period === "" ? 0 : toInt(r.period);
-        if (dd === null) { errors.push(at("preferences", r) + "Day must be Mon, Tue, Wed, Thu, Fri or Sat (or empty for every day)."); return; }
-        if (r.period !== "" && !(pp >= 1 && pp <= P)) { errors.push(at("preferences", r) + "Period must be 1-" + P + " (or empty for the whole day)."); return; }
+        if (dd === null) { bad("preferences", x.i, "Day must be Mon, Tue, Wed, Thu, Fri or Sat (or empty for every day)."); return; }
+        if (r.period !== "" && !(pp >= 1 && pp <= P)) { bad("preferences", x.i, "Period must be 1-" + P + " (or empty for the whole day)."); return; }
         o.day = dd; o.period = pp;
       }
       preferences.push(o);
     });
 
-    // Capacity checks inside this file
+    // Capacity checks inside this year
     Object.keys(secLoad).forEach(function (s) {
-      if (secLoad[s] > slots) errors.push("Section " + s + " has " + secLoad[s] + " periods a week but only " + slots + " slots exist.");
+      if (secLoad[s] > slots) bad("sections", secIdx[s.toUpperCase()], "Section " + s + " has " + secLoad[s] + " periods a week but only " + slots + " slots exist.", s);
     });
     Object.keys(labBlocks).forEach(function (s) {
-      if (labBlocks[s] > DAYS.length) errors.push("Section " + s + " has " + labBlocks[s] + " lab blocks a week, but only one lab per day is allowed (" + DAYS.length + " days).");
+      if (labBlocks[s] > DAYS.length) bad("sections", secIdx[s.toUpperCase()], "Section " + s + " has " + labBlocks[s] + " lab blocks a week, but only one lab per day is allowed (" + DAYS.length + " days).", s);
     });
     Object.keys(facLoad).forEach(function (f) {
-      if (facLoad[f] > slots) errors.push("Faculty " + f + " has " + facLoad[f] + " periods a week but only " + slots + " slots exist.");
+      if (facLoad[f] > slots) bad("faculty", facIdx[nameKey(f)], "Faculty " + f + " has " + facLoad[f] + " periods a week but only " + slots + " slots exist.");
     });
-    if (errors.length) return { errors: errors, warnings: warnings };
+    if (issues.length) return { issues: issues, warnings: warnings, payload: null };
 
-    return { errors: [], warnings: warnings, payload: {
-      version: 1,
+    return { issues: [], warnings: warnings, payload: {
+      version: 2,
       settings: { department: dept.name, year: year, semester: st.semester, periods: P, lunch: L },
       sections: sections, faculty: faculty, subjects: subjects, labs: labs, activities: activities, preferences: preferences } };
   }
 
-  // Merge accepted submissions into the data the timetable generator uses.
+  function issueText(it) {
+    if (it.t && it.i >= 0) return SPEC[it.t].title + " row " + (it.i + 1) + ": " + it.msg;
+    return it.t ? SPEC[it.t].title + ": " + it.msg : it.msg;
+  }
+
+  // Quick check used by tests: workbook rows -> errors list + payload
+  function parseSubmission(sheets, dept, year) {
+    var m = modelFromSheets(sheets);
+    if (m.errors.length) return { errors: m.errors, warnings: [] };
+    var v = validateModel(m.model, dept, year);
+    return { errors: v.issues.map(issueText), warnings: v.warnings, payload: v.payload || undefined };
+  }
+
+  // Data saved by the earlier version identified faculty by ID. Turn it into the name-based format.
+  function upgradePayload(p) {
+    if (!p || (p.version && p.version >= 2)) return p;
+    var nm = {}; (p.faculty || []).forEach(function (f) { if (f.id != null) nm[String(f.id).toUpperCase()] = f.name; });
+    function n(id) { return nm[String(id).toUpperCase()] || String(id); }
+    var q = JSON.parse(JSON.stringify(p)); q.version = 2;
+    q.faculty = (p.faculty || []).map(function (f) { return { name: f.name, home: f.home, min: f.min, max: f.max }; });
+    q.subjects = (p.subjects || []).map(function (x) { return { code: x.code, name: x.name, section: x.section, faculty: x.faculty || n(x.facultyId), periods: x.periods, group: x.group }; });
+    q.labs = (p.labs || []).map(function (x) { return { name: x.name, room: x.room, duration: x.duration, section: x.section, batch: x.batch, rollFrom: x.rollFrom, rollTo: x.rollTo, faculty: x.faculty || (x.facultyIds || []).map(n), hours: x.hours }; });
+    q.preferences = (p.preferences || []).map(function (x) { return { faculty: x.faculty || n(x.facultyId), rule: x.rule, day: x.day, period: x.period, limit: x.limit, priority: x.priority }; });
+    return q;
+  }
+
+  // A saved payload back to an editable model
+  function modelFromPayload(p0) {
+    var p = upgradePayload(p0);
+    function S(v) { return v == null ? "" : String(v); }
+    var s = p.settings || {};
+    return {
+      settings: [{ department: S(s.department), year: S(s.year), semester: S(s.semester), workingDays: "Mon-Sat", periods: S(s.periods), lunch: S(s.lunch) }],
+      sections: (p.sections || []).map(function (x) { return { name: S(x.name), strength: x.strength ? S(x.strength) : "", room: S(x.room), rollFrom: S(x.rollFrom), rollTo: S(x.rollTo) }; }),
+      faculty: (p.faculty || []).map(function (x) { return { name: S(x.name), home: S(x.home), min: x.min == null ? "" : S(x.min), max: x.max == null ? "" : S(x.max) }; }),
+      subjects: (p.subjects || []).map(function (x) { return { code: S(x.code), name: S(x.name), section: S(x.section), faculty: S(x.faculty), periods: S(x.periods), group: S(x.group) }; }),
+      labs: (p.labs || []).map(function (x) { return { name: S(x.name), room: S(x.room), duration: S(x.duration), section: S(x.section), batch: S(x.batch), rollFrom: S(x.rollFrom), rollTo: S(x.rollTo), faculty: (x.faculty || []).join(";"), hours: S(x.hours) }; }),
+      activities: (p.activities || []).map(function (x) { return { name: S(x.name), section: S(x.section), periods: S(x.periods), days: (x.days || []).join(";"), periodPrefs: (x.periodPrefs || []).join(";") }; }),
+      preferences: (p.preferences || []).map(function (x) {
+        var maxRule = x.rule === "Max Per Day" || x.rule === "Max In A Row";
+        return { faculty: S(x.faculty), rule: S(x.rule), day: S(x.day), period: maxRule ? S(x.limit) : (x.period ? S(x.period) : ""), priority: S(x.priority) };
+      })
+    };
+  }
+
+  // ---- Merge accepted submissions into the data the timetable generator uses ----
   // accepted: [{department_id, academic_year, payload}], depts: [{id, code, name}]
-  function buildData(accepted, depts) {
+  function buildData(accepted0, depts) {
     var errors = [], warnings = [];
-    if (!accepted || !accepted.length) return { errors: ["No accepted submissions yet."], warnings: [] };
+    if (!accepted0 || !accepted0.length) return { errors: ["No accepted submissions yet."], warnings: [] };
+    var accepted = accepted0.map(function (a) { return { department_id: a.department_id, academic_year: a.academic_year, payload: upgradePayload(a.payload) }; });
     var deptOf = {}; depts.forEach(function (d) { deptOf[d.id] = d; });
     var subs = accepted.slice().sort(function (a, b) {
       var da = deptOf[a.department_id] || {}, db = deptOf[b.department_id] || {};
@@ -217,20 +289,27 @@
     });
     if (errors.length) return { errors: errors, warnings: warnings };
 
-    // Faculty by ID, shared across all departments
-    var fac = {}, nameCount = {};
+    // Faculty by name, shared across all departments
+    var fac = {};
     subs.forEach(function (s) {
       s.payload.faculty.forEach(function (f) {
-        var k = f.id.toUpperCase();
-        if (!fac[k]) fac[k] = { id: f.id, name: f.name, min: f.min, max: f.max };
-        else if (fac[k].name.toLowerCase() !== f.name.toLowerCase()) warnings.push("Faculty ID " + f.id + " has two names: " + fac[k].name + " and " + f.name + ". Using " + fac[k].name + ".");
+        var k = nameKey(f.name);
+        if (!fac[k]) fac[k] = { name: f.name, min: f.min, max: f.max, depts: {} };
+        fac[k].depts[s.department_id] = 1;
       });
     });
-    Object.keys(fac).forEach(function (k) { var n = fac[k].name.toLowerCase(); nameCount[n] = (nameCount[n] || 0) + 1; });
-    Object.keys(fac).forEach(function (k) { fac[k].label = nameCount[fac[k].name.toLowerCase()] > 1 ? fac[k].name + " (" + fac[k].id + ")" : fac[k].name; });
-    function label(id) { return fac[id.toUpperCase()].label; }
+    function label(name) { return fac[nameKey(name)].name; }
+    // Warn about names that may be the same person written differently
+    var keys = Object.keys(fac), seenPair = 0;
+    for (var i = 0; i < keys.length && seenPair < 15; i++) {
+      for (var j = i + 1; j < keys.length && seenPair < 15; j++) {
+        var a = keys[i].split(" ").sort(), b = keys[j].split(" ").sort();
+        var sameWords = a.join(" ") === b.join(" ");
+        var subset = a.length !== b.length && (function (x, y) { return x.every(function (w) { return y.indexOf(w) >= 0; }); })(a.length < b.length ? a : b, a.length < b.length ? b : a);
+        if (sameWords || subset) { warnings.push('Check: "' + fac[keys[i]].name + '" and "' + fac[keys[j]].name + '" may be the same person. They are treated as different people.'); seenPair++; }
+      }
+    }
 
-    // Section names: if the same name is used by different department/year files, prefix them.
     var owners = {};
     subs.forEach(function (s) {
       s.payload.sections.forEach(function (x) {
@@ -247,8 +326,8 @@
     var data = { settings: { periods: P, lunch: L }, teachers: [], subjects: [], rooms: [], sections: [], classes: [], requirements: [], prefs: [], facultyMeta: {} };
     function addTo(list, v) { if (v && list.indexOf(v) < 0) list.push(v); }
     Object.keys(fac).forEach(function (k) {
-      addTo(data.teachers, fac[k].label);
-      data.facultyMeta[fac[k].label] = { min: fac[k].min, max: fac[k].max };
+      addTo(data.teachers, fac[k].name);
+      data.facultyMeta[fac[k].name] = { min: fac[k].min, max: fac[k].max };
     });
     subs.forEach(function (s) {
       var p = s.payload, room = {}, renamed = {};
@@ -259,12 +338,12 @@
       });
       p.subjects.forEach(function (x) {
         addTo(data.subjects, x.name);
-        data.requirements.push({ section: renamed[x.section], subject: x.name, teacher: label(x.facultyId), teachers: [label(x.facultyId)],
+        data.requirements.push({ section: renamed[x.section], subject: x.name, teacher: label(x.faculty), teachers: [label(x.faculty)],
           room: room[x.section], count: x.periods, type: "Theory", len: 1 });
       });
       p.labs.forEach(function (x) {
         var nm = x.name + (x.batch ? " (" + x.batch + ")" : "");
-        var ts = x.facultyIds.map(label);
+        var ts = x.faculty.map(label);
         addTo(data.subjects, nm); addTo(data.rooms, x.room);
         data.requirements.push({ section: renamed[x.section], subject: nm, teacher: ts[0], teachers: ts, room: x.room, count: x.hours, type: "Lab", len: x.duration });
       });
@@ -274,40 +353,340 @@
           type: "Activity", len: 1, prefDays: x.days, prefPeriods: x.periodPrefs });
       });
       p.preferences.forEach(function (x) {
-        if (!fac[x.facultyId.toUpperCase()]) return;
-        data.prefs.push({ teacher: label(x.facultyId), rule: x.rule, day: x.day, period: x.period, limit: x.limit, priority: x.priority });
+        if (!fac[nameKey(x.faculty)]) return;
+        data.prefs.push({ teacher: label(x.faculty), rule: x.rule, day: x.day, period: x.period, limit: x.limit, priority: x.priority });
       });
     });
     return { errors: [], warnings: warnings, data: data };
   }
 
-  var api = { parseSubmission: parseSubmission, buildData: buildData, SPEC: SPEC, norm: norm };
+  var api = { parseSubmission: parseSubmission, modelFromSheets: modelFromSheets, validateModel: validateModel, modelFromPayload: modelFromPayload,
+              upgradePayload: upgradePayload, buildData: buildData, issueText: issueText, blankRow: blankRow, nameKey: nameKey, yearOf: yearOf, SPEC: SPEC, norm: norm };
   if (typeof module !== "undefined" && module.exports) module.exports = api; else root.KITS = api;
 
   if (typeof document === "undefined") return;     // stop here when running outside a browser (tests)
 
-  /* ================= Part 2: the Submissions screen ================= */
+  /* ====================== Part 2: screens ====================== */
   var $ = function (id) { return document.getElementById(id); };
-  var profile = null, depts = [], versions = [], years = 4, target = null;
   var esc = function (s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); };
-  var isAdminUser = function () { return profile && profile.role === "college_admin"; };
-  var canAct = function (deptId) { return !!profile && (isAdminUser() || profile.department_id === deptId); };
   var ready = function () { return typeof sb !== "undefined" && sb; };
-
-  function feedback(text, ok, list) {
-    var e = $("portal-feedback"); if (!e) return;
+  function fmt(d) { return d ? new Date(d).toLocaleDateString() : ""; }
+  function fmtDT(d) { return d ? new Date(d).toLocaleString() : ""; }
+  function msg(elId, text, ok, list) {
+    var e = $(elId); if (!e) return;
     e.className = ok ? "success-note" : "error-note";
     var h = esc(text);
     if (list && list.length) h += "<ul>" + list.slice(0, 25).map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") + (list.length > 25 ? "<li>... and " + (list.length - 25) + " more</li>" : "") + "</ul>";
     e.innerHTML = h;
   }
+  function latest(arr) { return arr.slice().sort(function (a, b) { return b.version_no - a.version_no; })[0]; }
+  var META = "id,department_id,academic_year,version_no,status,source_filename,submitted_at,submitted_by,review_note,reviewed_at";
+  async function getPayload(id) {
+    var r = await sb.from("submission_versions").select("payload").eq("id", id).single();
+    if (r.error) throw r.error;
+    return r.data.payload;
+  }
+  async function loadDepts() {
+    var s = await sb.from("kits_settings").select("required_year_count").eq("id", true).single();
+    if (s.error) throw s.error;
+    var d = await sb.from("departments").select("id,code,name").eq("active", true).order("name");
+    if (d.error) throw d.error;
+    return { years: s.data.required_year_count, depts: d.data || [] };
+  }
+
+  /* ---------- Shared editor: one drop-down block per section ----------
+     ctx = { root, uid, dept, year, mode: 'edit' | 'admin' | 'view', model, verified, open, filename, dirty, issues } */
+  function ensureModel(m) { TABLES.forEach(function (t) { if (!Array.isArray(m[t])) m[t] = []; }); return m; }
+  function newCtx(root, uid, dept, year, mode, model, filename) {
+    return { root: root, uid: uid, dept: dept, year: year, mode: mode, model: ensureModel(model), verified: {}, open: {}, init: false, filename: filename || "", dirty: false, issues: [], perBlock: {} };
+  }
+  function matchSec(m, name) {
+    var k = str(name).toUpperCase(); if (!k) return -1;
+    for (var i = 0; i < m.sections.length; i++) if (str(m.sections[i].name).toUpperCase() === k) return i;
+    return -1;
+  }
+  function groupRows(m) {
+    var g = { names: [], s: {}, fix: { subjects: [], labs: [], activities: [] } }, seen = {};
+    m.sections.forEach(function (s, i) {
+      var k = str(s.name).toUpperCase(); if (!k || seen[k]) return; seen[k] = 1;
+      g.names.push(i); g.s[i] = { subjects: [], labs: [], activities: [] };
+    });
+    ["subjects", "labs", "activities"].forEach(function (t) {
+      m[t].forEach(function (r, i) {
+        var si = matchSec(m, r.section);
+        if (si >= 0 && g.s[si]) g.s[si][t].push(i);
+        else if (str(r.section) !== "" || Object.keys(r).some(function (k) { return k !== "section" && str(r[k]) !== ""; })) g.fix[t].push(i);
+      });
+    });
+    return g;
+  }
+  var COLS = {
+    subjects: [["code", "Code"], ["name", "Subject"], ["faculty", "Faculty name", "fac"], ["periods", "Periods/week"], ["group", "Same-time group"]],
+    labs: [["name", "Lab"], ["room", "Room"], ["duration", "Hours per block", "dur"], ["batch", "Batch"], ["rollFrom", "Roll from"], ["rollTo", "Roll to"], ["faculty", "Faculty names (a;b)", "fac"], ["hours", "Hours/week"]],
+    activities: [["name", "Activity"], ["periods", "Periods/week"], ["days", "Days (a;b)"], ["periodPrefs", "Periods (a;b)"]],
+    faculty: [["name", "Name"], ["home", "Home department"], ["min", "Min hours"], ["max", "Max hours"]],
+    preferences: [["faculty", "Faculty name", "fac"], ["rule", "Rule", "rule"], ["day", "Day"], ["period", "Period / limit"], ["priority", "Priority", "prio"]],
+    fixSub: [["section", "Section", "sec"], ["code", "Code"], ["name", "Subject"], ["faculty", "Faculty name", "fac"], ["periods", "Periods/week"], ["group", "Same-time group"]],
+    fixLab: [["section", "Section", "sec"], ["name", "Lab"], ["room", "Room"], ["duration", "Hours per block", "dur"], ["batch", "Batch"], ["faculty", "Faculty names", "fac"], ["hours", "Hours/week"]],
+    fixAct: [["section", "Section", "sec"], ["name", "Activity"], ["periods", "Periods/week"], ["days", "Days"], ["periodPrefs", "Periods"]]
+  };
+
+  function cellHtml(ctx, t, i, c) {
+    var k = c[0], kind = c[2], v = str(ctx.model[t][i][k]), base = ' data-t="' + t + '" data-i="' + i + '" data-k="' + k + '"';
+    var dis = ctx.mode === "view" ? " disabled" : "";
+    function sel(opts) {
+      if (opts.indexOf(v) < 0) opts = opts.concat([v]);
+      return "<select" + base + dis + ">" + opts.map(function (o) { return '<option value="' + esc(o) + '"' + (o === v ? " selected" : "") + ">" + esc(o || "-") + "</option>"; }).join("") + "</select>";
+    }
+    if (kind === "dur") return sel(["", "2", "3"]);
+    if (kind === "rule") return sel(["", "Unavailable", "Preferred Free", "Max Per Day", "Max In A Row"]);
+    if (kind === "prio") return sel(["", "Mandatory", "Preferred"]);
+    return "<input" + base + ' value="' + esc(v) + '"' + (kind === "ro" || ctx.mode === "view" ? " readonly" : "") +
+      (kind === "fac" ? ' list="dl-fac-' + ctx.uid + '"' : "") + (kind === "sec" ? ' list="dl-sec-' + ctx.uid + '"' : "") + ">";
+  }
+  function tableHtml(ctx, t, idxs, cols, noDelete) {
+    var del = !noDelete && ctx.mode !== "view";
+    var h = '<div class="table-wrap"><table class="edit-table"><tr>' + cols.map(function (c) { return "<th>" + esc(c[1]) + "</th>"; }).join("") + (del ? "<th></th>" : "") + "</tr>";
+    idxs.forEach(function (i) {
+      h += '<tr data-r="' + t + ":" + i + '">' + cols.map(function (c) { return "<td>" + cellHtml(ctx, t, i, c) + "</td>"; }).join("") +
+        (del ? '<td><button class="del-x" data-act="del" data-t="' + t + '" data-i="' + i + '" title="Delete this row">×</button></td>' : "") + "</tr>";
+    });
+    return h + "</table></div>";
+  }
+  function addBtn(ctx, t, label, si) {
+    return ctx.mode === "view" ? "" : '<button class="btn-gray sm" data-act="add" data-t="' + t + '"' + (si != null ? ' data-s="' + si + '"' : "") + ">" + label + "</button>";
+  }
+  function sectionStats(ctx, si) {
+    var m = ctx.model, name = m.sections[si].name, st = (m.settings || [])[0] || {}, P = toInt(st.periods) || 6, acad = 0, extra = 0, subs = 0, labs = 0, acts = 0;
+    function me(r) { return str(r.section).toUpperCase() === str(name).toUpperCase(); }
+    m.subjects.filter(me).forEach(function (r) { if (str(r.name)) { subs++; acad += toInt(r.periods) || 0; } });
+    m.labs.filter(me).forEach(function (r) { if (str(r.name)) { labs++; acad += toInt(r.hours) || 0; } });
+    m.activities.filter(me).forEach(function (r) { if (str(r.name)) { acts++; extra += toInt(r.periods) || 0; } });
+    var cap = 6 * P, used = acad + extra;
+    return { subs: subs, labs: labs, acts: acts, acad: acad, extra: extra, used: used, cap: cap,
+      text: used + " / " + cap + " hrs · Academic " + acad + " · Extracurricular " + extra + " · " + subs + " subjects, " + labs + " labs, " + acts + " activities" };
+  }
+  function blockHead(ctx, key, title, extra, counts) {
+    var open = !!ctx.open[key];
+    return '<div class="sec-head"><button type="button" class="sec-toggle" data-act="toggle" data-blk="' + key + '"><span class="arrow">' + (open ? "▾" : "▸") + "</span> " + title + "</button>" +
+      '<span class="sec-counts" data-counts="' + key + '">' + (counts || "") + '</span><span class="sec-status" data-status="' + key + '"></span><span class="issue-badge" data-badge="' + key + '"></span>' + (extra || "") + "</div>";
+  }
+  function sectionBlock(ctx, si, g) {
+    var m = ctx.model, s = m.sections[si], key = "s" + si, open = !!ctx.open[key];
+    var tick = ctx.mode === "edit" ? '<label class="tick"><input type="checkbox" data-act="tick" data-s="' + si + '"' + (ctx.verified[s.name] ? " checked" : "") + "> I have verified this section</label>" : "";
+    var counts = sectionStats(ctx, si).text;
+    var h = '<div class="sec-block' + (open ? "" : " collapsed") + '" data-block="' + key + '">' + blockHead(ctx, key, "Section " + esc(s.name), tick, counts) + '<div class="sec-body"><div class="issues" data-issues="' + key + '"></div>';
+    h += tableHtml(ctx, "sections", [si], [["name", "Section", "ro"], ["strength", "Strength"], ["room", "Classroom"], ["rollFrom", "Roll from"], ["rollTo", "Roll to"]], true);
+    h += "<h4>Subjects</h4>" + tableHtml(ctx, "subjects", g.subjects, COLS.subjects) + addBtn(ctx, "subjects", "+ Add subject", si);
+    h += "<h4>Labs</h4>" + tableHtml(ctx, "labs", g.labs, COLS.labs) + addBtn(ctx, "labs", "+ Add lab", si);
+    h += "<h4>Activity periods</h4>" + tableHtml(ctx, "activities", g.activities, COLS.activities) + addBtn(ctx, "activities", "+ Add activity", si);
+    return h + "</div></div>";
+  }
+
+  function renderEditor(ctx) {
+    var m = ctx.model, g = groupRows(m), edit = ctx.mode !== "view", keepScroll = window.pageYOffset;
+    var h = '<datalist id="dl-fac-' + ctx.uid + '">' + m.faculty.filter(function (f) { return str(f.name); }).map(function (f) { return '<option value="' + esc(f.name) + '">'; }).join("") + "</datalist>" +
+            '<datalist id="dl-sec-' + ctx.uid + '">' + g.names.map(function (i) { return '<option value="' + esc(m.sections[i].name) + '">'; }).join("") + "</datalist>";
+    var title = ctx.mode === "view" ? "Read-only view" : (ctx.mode === "admin" ? "Administrator correction" : "Check your data section by section");
+    h += '<div class="ed-top"><div><h3>' + title + " · Year " + ctx.year + " · " + esc(ctx.dept.name) + '</h3><div class="hint">' + (ctx.filename ? "From: " + esc(ctx.filename) + " · " : "") +
+         (ctx.mode === "edit" ? "Open each section, fix anything in red, then tick it." : (ctx.mode === "admin" ? "Change what is wrong, then press Save corrections." : "Open a section to see its data.")) + "</div></div>" +
+         '<div class="ed-top-actions"><button class="btn-gray sm" data-act="expandall">Open all</button><button class="btn-gray sm" data-act="collapseall">Close all</button>' +
+         (edit ? '<button class="btn-gray sm" data-act="addsec">+ Add section</button>' : "") +
+         (ctx.mode === "view" && ctx.uid === "f" ? '<button class="btn-gray sm" data-act="closeview">Close</button>' : "") + "</div></div>";
+    if (edit) h += '<div class="ed-summary"></div>';
+    var cOpen = !!ctx.open.c;
+    h += '<div class="sec-block common' + (cOpen ? "" : " collapsed") + '" data-block="c">' + blockHead(ctx, "c", "Common data (faculty and rules)", "", m.faculty.length + " faculty") +
+         '<div class="sec-body"><div class="issues" data-issues="c"></div>' +
+         "<h4>Settings</h4>" + tableHtml(ctx, "settings", [0], [["department", "Department", "ro"], ["year", "Year", "ro"], ["semester", "Semester"], ["periods", "Periods per day"], ["lunch", "Lunch after period"]], true) +
+         "<h4>Faculty</h4>" + tableHtml(ctx, "faculty", m.faculty.map(function (_, i) { return i; }), COLS.faculty) + addBtn(ctx, "faculty", "+ Add faculty") +
+         "<h4>Faculty rules (optional)</h4>" + tableHtml(ctx, "preferences", m.preferences.map(function (_, i) { return i; }), COLS.preferences) + addBtn(ctx, "preferences", "+ Add rule") + "</div></div>";
+    g.names.forEach(function (si) { h += sectionBlock(ctx, si, g.s[si]); });
+    var fixN = g.fix.subjects.length + g.fix.labs.length + g.fix.activities.length;
+    if (fixN) {
+      var fOpen = ctx.open.f !== false;
+      h += '<div class="sec-block fixit' + (fOpen ? "" : " collapsed") + '" data-block="f">' + blockHead(ctx, "f", "Rows that need a section", "", fixN + " rows") +
+           '<div class="sec-body"><div class="issues" data-issues="f"></div><p class="hint">These rows name a section that is not in your list. Pick a section in the Section column.</p>';
+      if (g.fix.subjects.length) h += "<h4>Subjects</h4>" + tableHtml(ctx, "subjects", g.fix.subjects, COLS.fixSub);
+      if (g.fix.labs.length) h += "<h4>Labs</h4>" + tableHtml(ctx, "labs", g.fix.labs, COLS.fixLab);
+      if (g.fix.activities.length) h += "<h4>Activity periods</h4>" + tableHtml(ctx, "activities", g.fix.activities, COLS.fixAct);
+      h += "</div></div>";
+      if (ctx.open.f === undefined) ctx.open.f = true;
+    }
+    if (ctx.mode === "edit") {
+      h += '<div class="ed-footer"><label>Note for the administrator (optional)<input class="ed-note" placeholder="e.g. Semester 1 data"></label>' +
+           '<div class="ed-footer-actions"><button class="btn-gray" data-act="save">Save draft</button><button class="btn-green ed-submit" data-act="submit" disabled>Submit to administrator</button>' +
+           '<button class="btn-gray" data-act="cancel">Close without saving</button></div><div class="hint ed-hint"></div></div>';
+    } else if (ctx.mode === "admin") {
+      h += '<div class="ed-footer"><label>Note about this correction (kept in the history, optional)<input class="ed-note" placeholder="e.g. Fixed faculty name spelling"></label>' +
+           '<div class="ed-footer-actions"><button class="btn-green ed-submit" data-act="adm-save" disabled>Save corrections</button><button class="btn-gray" data-act="adm-cancel">Cancel</button></div><div class="hint ed-hint"></div></div>';
+    }
+    ctx.root.innerHTML = h;
+    refreshIssues(ctx);
+    if (edit) {
+      if (!ctx.init) {                                   // first time: open the sections that have problems
+        ctx.init = true;
+        Object.keys(ctx.perBlock).forEach(function (key) {
+          ctx.open[key] = true;
+          var b = ctx.root.querySelector('[data-block="' + key + '"]');
+          if (b) { b.classList.remove("collapsed"); var ar = b.querySelector(".arrow"); if (ar) ar.textContent = "▾"; }
+        });
+      }
+    }
+    window.scrollTo(0, keepScroll);
+  }
+
+  function sectionKeyOf(ctx, it) {                 // which block does an issue belong to? "c", "f" or "s<index>"
+    var m = ctx.model, si = -1;
+    if (it.section) si = matchSec(m, it.section);
+    else if (it.t === "sections" && it.i >= 0) si = matchSec(m, m.sections[it.i].name);
+    else if ((it.t === "subjects" || it.t === "labs" || it.t === "activities") && it.i >= 0) si = matchSec(m, m[it.t][it.i].section);
+    if (si >= 0) return "s" + si;
+    if ((it.t === "subjects" || it.t === "labs" || it.t === "activities") && it.i >= 0) return "f";
+    return "c";
+  }
+
+  function refreshIssues(ctx) {
+    var root = ctx.root, v = validateModel(ctx.model, ctx.dept, ctx.year);
+    ctx.issues = v.issues;
+    root.querySelectorAll(".bad").forEach(function (e) { e.classList.remove("bad"); });
+    root.querySelectorAll("[data-issues]").forEach(function (e) { e.innerHTML = ""; });
+    root.querySelectorAll("[data-badge]").forEach(function (e) { e.textContent = ""; });
+    var perBlock = {};
+    v.issues.forEach(function (it) {
+      var key = sectionKeyOf(ctx, it); (perBlock[key] = perBlock[key] || []).push(it);
+      if (it.i >= 0) { var tr = root.querySelector('tr[data-r="' + it.t + ":" + it.i + '"]'); if (tr) tr.classList.add("bad"); }
+    });
+    ctx.perBlock = perBlock;
+    ctx.model.sections.forEach(function (s, si) {                      // live hours, ratio and status for every section
+      if (!str(s.name) || matchSec(ctx.model, s.name) !== si) return;
+      var c = root.querySelector('[data-counts="s' + si + '"]'), stt = root.querySelector('[data-status="s' + si + '"]'), info = sectionStats(ctx, si);
+      if (c) c.textContent = info.text;
+      if (stt) {
+        var label = perBlock["s" + si] ? "Error" : (ctx.mode === "edit" ? (ctx.verified[s.name] ? "Verified" : "Not verified") : "Valid");
+        stt.textContent = label; stt.className = "sec-status " + (label === "Error" ? "s-err" : (label === "Not verified" ? "s-warn" : "s-ok"));
+      }
+    });
+    Object.keys(perBlock).forEach(function (key) {
+      var box = root.querySelector('[data-issues="' + key + '"]');
+      if (box) box.innerHTML = "<ul>" + perBlock[key].map(function (it) { return "<li>" + esc(issueText(it)) + "</li>"; }).join("") + "</ul>";
+      var bd = root.querySelector('[data-badge="' + key + '"]');
+      if (bd) bd.textContent = perBlock[key].length + " problem" + (perBlock[key].length > 1 ? "s" : "");
+    });
+    var names = [], ticked = 0, allTicked = true;
+    ctx.model.sections.forEach(function (s, si) {
+      if (!str(s.name) || matchSec(ctx.model, s.name) !== si) return;
+      names.push(s.name);
+      if (ctx.mode !== "edit") return;
+      var box = root.querySelector('input[data-act="tick"][data-s="' + si + '"]'), blocked = !!perBlock["s" + si];
+      if (blocked) ctx.verified[s.name] = false;
+      if (box) { box.disabled = blocked; box.checked = !!ctx.verified[s.name]; }
+      if (ctx.verified[s.name]) ticked++; else allTicked = false;
+    });
+    ctx.model.sections.forEach(function (s, si) {                      // keep the status words in step with the ticks
+      var stt = root.querySelector('[data-status="s' + si + '"]');
+      if (stt && ctx.mode === "edit" && !perBlock["s" + si]) { stt.textContent = ctx.verified[s.name] ? "Verified" : "Not verified"; stt.className = "sec-status " + (ctx.verified[s.name] ? "s-ok" : "s-warn"); }
+    });
+    var n = v.issues.length, sum = root.querySelector(".ed-summary");
+    if (sum) {
+      sum.className = "ed-summary " + (n ? "has-issues" : "all-good");
+      sum.textContent = (n ? n + " problem" + (n > 1 ? "s" : "") + " to fix (marked in red)." : "No problems found.") + (ctx.mode === "edit" ? "  " + ticked + " of " + names.length + " sections ticked." : "");
+    }
+    var ok = n === 0 && names.length > 0 && (ctx.mode !== "edit" || allTicked);
+    var btn = root.querySelector(".ed-submit"), hint = root.querySelector(".ed-hint");
+    if (btn) btn.disabled = !ok;
+    if (hint) hint.textContent = ok ? "" : (n ? "Fix the problems first." : (names.length ? "Tick every section to enable Submit." : "Add at least one section."));
+  }
+
+  function rowSection(ctx, t, i) {
+    var m = ctx.model;
+    if (t === "sections") return str(m.sections[i].name);
+    if (t === "subjects" || t === "labs" || t === "activities") { var si = matchSec(m, m[t][i].section); return si >= 0 ? m.sections[si].name : ""; }
+    return "";
+  }
+  function onEdit(ctx, e, final) {
+    var el = e.target, t = el.getAttribute("data-t");
+    if (!t || ctx.mode === "view") return;
+    var i = Number(el.getAttribute("data-i")), k = el.getAttribute("data-k");
+    ctx.model[t][i][k] = el.value; ctx.dirty = true;
+    var sec = rowSection(ctx, t, i);
+    if (sec) ctx.verified[sec] = false;
+    if (final && k === "section") { renderEditor(ctx); return; }          // the row may move to another block
+    refreshIssues(ctx);
+  }
+  function setOpen(ctx, key, open) {
+    ctx.open[key] = open;
+    var b = ctx.root.querySelector('[data-block="' + key + '"]');
+    if (!b) return;
+    b.classList.toggle("collapsed", !open);
+    var ar = b.querySelector(".arrow"); if (ar) ar.textContent = open ? "▾" : "▸";
+  }
+  // Clicks shared by both editors. Returns true when handled.
+  function editorClick(ctx, act, b) {
+    if (act === "toggle") { var key = b.getAttribute("data-blk"); setOpen(ctx, key, !ctx.open[key]); return true; }
+    if (act === "expandall" || act === "collapseall") {
+      ctx.root.querySelectorAll("[data-block]").forEach(function (blk) { setOpen(ctx, blk.getAttribute("data-block"), act === "expandall"); });
+      return true;
+    }
+    if (ctx.mode === "view") return false;
+    if (act === "tick") { var nm = ctx.model.sections[Number(b.getAttribute("data-s"))].name; ctx.verified[nm] = b.checked; ctx.dirty = true; refreshIssues(ctx); return true; }
+    if (act === "addsec") {
+      var name = (prompt("New section name (for example CSE-1C):") || "").trim();
+      if (!name) return true;
+      if (matchSec(ctx.model, name) >= 0) { alert("That section already exists."); return true; }
+      var row = blankRow("sections"); row.name = name; ctx.model.sections.push(row); ctx.dirty = true; ctx.open["s" + (ctx.model.sections.length - 1)] = true; renderEditor(ctx); return true;
+    }
+    if (act === "add") {
+      var t = b.getAttribute("data-t"), nr = blankRow(t), si = b.getAttribute("data-s");
+      if (si !== null && si !== "") { nr.section = ctx.model.sections[Number(si)].name; ctx.open["s" + si] = true; }
+      ctx.model[t].push(nr); ctx.dirty = true; renderEditor(ctx); return true;
+    }
+    if (act === "del") {
+      var dt = b.getAttribute("data-t"), di = Number(b.getAttribute("data-i")), sc = rowSection(ctx, dt, di);
+      ctx.model[dt].splice(di, 1); ctx.dirty = true; if (sc) ctx.verified[sc] = false; renderEditor(ctx); return true;
+    }
+    return false;
+  }
+  // Typing is picked up by whichever editor is open inside `host`.
+  function bindEditor(host, getCtx) {
+    host.addEventListener("input", function (e) { var c = getCtx(); if (c && c.root && c.root.contains(e.target) && e.target.tagName === "INPUT" && e.target.hasAttribute("data-t")) onEdit(c, e, false); });
+    host.addEventListener("change", function (e) { var c = getCtx(); if (c && c.root && c.root.contains(e.target) && e.target.hasAttribute("data-t")) onEdit(c, e, true); });
+  }
+  function inCtx(ctx, el) { return ctx && ctx.root && ctx.root.contains(el); }
+
+  /* ====================== Faculty dashboard ("Submissions") ====================== */
+  var S = { profile: null, depts: [], versions: [], years: 4, ctx: null, target: null, timer: null };
+  var isStaff = function () { return S.profile && S.profile.role === "department_staff"; };
+  var canAct = function (deptId) { return isStaff() && S.profile.department_id === deptId; };
+  var deptById = function (id) { return S.depts.filter(function (x) { return x.id === id; })[0]; };
+  var fbF = function (t, ok, l) { msg("portal-feedback", t, ok, l); };
 
   async function loadVersions() {
-    var r = await sb.from("submission_versions")
-      .select("id,department_id,academic_year,version_no,status,source_filename,submitted_at,review_note,reviewed_at")
-      .order("submitted_at", { ascending: false });
+    var r = await sb.from("submission_versions").select(META).order("submitted_at", { ascending: false });
     if (r.error) throw r.error;
-    versions = r.data || [];
+    S.versions = r.data || [];
+  }
+  function slot(deptId, y) {
+    var all = S.versions.filter(function (v) { return v.department_id === deptId && v.academic_year === y; });
+    function pick(st) { return latest(all.filter(function (v) { return v.status === st; })); }
+    return { accepted: pick("accepted"), pending: pick("pending"), rejected: pick("rejected"), draft: pick("draft") };
+  }
+  // One clear status per year
+  function info(deptId, y) {
+    var s = slot(deptId, y), o = { s: s, label: "Not submitted", cls: "st-none", detail: "", reason: "", note: "" };
+    if (s.pending) {
+      o.label = s.accepted ? "Replacement pending" : "Pending review"; o.cls = "st-wait";
+      o.detail = (s.pending.source_filename || "") + " · " + fmt(s.pending.submitted_at);
+      if (s.accepted) o.detail += " (the accepted data stays active)";
+    } else if (s.accepted) {
+      o.label = "Accepted"; o.cls = "st-ok"; o.detail = "v" + s.accepted.version_no + " · " + (s.accepted.source_filename || "") + " · " + fmt(s.accepted.reviewed_at);
+      o.note = s.accepted.review_note || "";
+      if (s.rejected && s.rejected.version_no > s.accepted.version_no) o.reason = "Your last replacement was rejected: " + (s.rejected.review_note || "no reason given");
+    } else if (s.rejected) {
+      o.label = "Rejected"; o.cls = "st-bad"; o.detail = (s.rejected.source_filename || "") + " · " + fmt(s.rejected.reviewed_at);
+      o.reason = "Reason: " + (s.rejected.review_note || "no reason given");
+    } else if (s.draft) { o.label = "Draft"; o.cls = "st-draft"; o.detail = "saved " + fmt(s.draft.submitted_at); }
+    if (s.draft && (s.pending || s.accepted || s.rejected)) o.detail += " · draft saved " + fmt(s.draft.submitted_at);
+    return o;
   }
 
   async function loadProfile() {
@@ -315,107 +694,89 @@
     if (u.error || !u.data.user) throw new Error("Please sign in.");
     var p = await sb.from("user_profiles").select("*").eq("user_id", u.data.user.id).maybeSingle();
     if (p.error) throw p.error;
-    if (!p.data) throw new Error("This login has no role yet. Ask the administrator to link it (see schema.sql, step 2).");
+    if (!p.data) throw new Error("This login has no role yet. Ask the administrator to link it.");
     if (!p.data.approved) throw new Error("Your account is waiting for approval.");
-    profile = p.data;
-    var s = await sb.from("kits_settings").select("required_year_count").eq("id", true).single();
-    if (s.error) throw s.error;
-    years = s.data.required_year_count;
-    var d = await sb.from("departments").select("id,code,name").eq("active", true).order("name");
-    if (d.error) throw d.error;
-    depts = d.data || [];
+    if (p.data.role === "college_admin") {
+      if (typeof kitsRefreshRole === "function") await kitsRefreshRole();
+      showPage("adminsubs"); return;
+    }
+    S.profile = p.data;
+    var d = await loadDepts(); S.depts = d.depts; S.years = d.years;
     await loadVersions();
     $("portal-auth").classList.add("hidden");
     $("portal-user").classList.remove("hidden");
-    $("portal-user-label").textContent = profile.display_name;
-    var mine = depts.filter(function (x) { return x.id === profile.department_id; })[0];
-    $("portal-role-label").textContent = isAdminUser() ? "College administrator - all departments" : "Department staff - " + (mine ? mine.name : "");
-    $("portal-admin-panel").classList.toggle("hidden", !isAdminUser());
+    $("portal-user-label").textContent = S.profile.display_name;
+    var mine = deptById(S.profile.department_id);
+    $("portal-role-label").textContent = "Department staff - " + (mine ? mine.name : "");
     if (typeof kitsRefreshRole === "function") await kitsRefreshRole();
-    render();
-    if (isAdminUser()) await renderStats();
+    S.ctx = null; renderHome(); startPolling();
   }
 
-  function slot(d, y) {
-    var all = versions.filter(function (v) { return v.department_id === d.id && v.academic_year === y; });
-    return {
-      accepted: all.filter(function (v) { return v.status === "accepted"; })[0],
-      pending: all.filter(function (v) { return v.status === "pending"; })[0],
-      rejected: all.filter(function (v) { return v.status === "rejected"; })[0]
-    };
+  function rowActions(d, y, allowed) {
+    var at = ' data-d="' + d.id + '" data-y="' + y + '"';
+    var lockTitle = ' disabled aria-disabled="true" title="Only this department\'s login can use this button"';
+    var h = '<button class="btn-gray sm" data-act="tpl"' + at + (allowed ? "" : lockTitle) + ">Blank workbook</button>";
+    if (!allowed) return h + '<button class="btn-blue sm" data-act="upload"' + at + lockTitle + ">Upload</button>";
+    var i = info(d.id, y), s = i.s;
+    if (s.pending) {
+      h += '<button class="btn-blue sm" disabled title="Waiting for administrator review">Upload</button><button class="btn-gray sm" data-act="viewv" data-id="' + s.pending.id + '"' + at + ">View submitted data</button>";
+      if (s.accepted) h += '<button class="btn-gray sm" data-act="viewv" data-id="' + s.accepted.id + '"' + at + ">View accepted data</button>";
+      return h;
+    }
+    h += '<button class="btn-blue sm" data-act="upload"' + at + ">" + (s.accepted ? "Upload replacement" : "Upload") + "</button>";
+    if (s.draft) h += '<button class="btn-green sm" data-act="continue" data-id="' + s.draft.id + '"' + at + '>Continue draft</button><button class="sm danger" data-act="discard"' + at + ">Delete draft</button>";
+    if (s.rejected && !s.accepted) h += '<button class="btn-green sm" data-act="fixrej" data-id="' + s.rejected.id + '"' + at + ">Correct rejected data</button>";
+    if (s.accepted) h += '<button class="btn-gray sm" data-act="viewv" data-id="' + s.accepted.id + '"' + at + '>View accepted data</button><button class="btn-gray sm" data-act="editcur" data-id="' + s.accepted.id + '"' + at + ">Edit (needs approval)</button>";
+    return h;
   }
-  function fmt(d) { return d ? new Date(d).toLocaleDateString() : ""; }
-
-  function statusHtml(d, y, allowed) {
+  function rowStatus(d, y, allowed) {
     if (!allowed) return '<span class="st st-lock">Locked</span>';
-    var s = slot(d, y), h = [];
-    if (s.accepted) h.push('<span class="st st-ok">Accepted</span> v' + s.accepted.version_no + " · " + esc(s.accepted.source_filename || "") + " · " + fmt(s.accepted.reviewed_at));
-    if (s.pending) h.push(s.accepted
-      ? '<span class="st st-wait">Replacement waiting for approval</span> (the accepted file stays active) · ' + esc(s.pending.source_filename || "")
-      : '<span class="st st-wait">Pending review</span> · ' + esc(s.pending.source_filename || "") + " · " + fmt(s.pending.submitted_at));
-    if (!s.accepted && !s.pending && s.rejected) h.push('<span class="st st-bad">Rejected</span> ' + esc(s.rejected.review_note || ""));
-    if (!h.length) h.push('<span class="st st-none">Not submitted</span>');
-    return h.join("<br>");
+    var i = info(d.id, y), h = '<span class="st ' + i.cls + '">' + i.label + "</span> " + esc(i.detail);
+    if (i.s.pending) h += '<div class="lock-note">Waiting for administrator review. You can upload again after it is accepted or rejected.</div>';
+    if (i.reason) h += '<div class="reject-note">' + esc(i.reason) + (i.s.accepted ? "" : "<br>Correct your data and submit again. No permission is needed.") + "</div>";
+    else if (i.note) h += '<div class="hint">Administrator note: ' + esc(i.note) + "</div>";
+    return h;
   }
-
-  function card(d) {
-    var allowed = canAct(d.id), admin = isAdminUser();
-    var dis = allowed ? "" : ' disabled aria-disabled="true" title="Only this department\'s login or the administrator can use this button"';
-    var badge = admin ? "ADMIN ACCESS" : (allowed ? "YOUR DEPARTMENT" : "LOCKED");
-    var h = '<div class="dept-card' + (allowed ? "" : " locked") + '"><div class="dept-head"><h3>' + esc(d.name) + '</h3><span class="badge' + (allowed ? " badge-on" : "") + '">' + badge + "</span></div>";
-    for (var y = 1; y <= years; y++) {
-      var s = slot(d, y), at = ' data-d="' + d.id + '" data-y="' + y + '"';
-      h += '<div class="year-row"><div class="yr-label">Year ' + y + '</div><div class="yr-status">' + statusHtml(d, y, allowed) + '</div><div class="yr-actions">' +
-        '<button class="btn-gray sm" data-act="tpl"' + at + dis + ">Blank workbook</button>" +
-        '<button class="btn-blue sm" data-act="upload"' + at + dis + ">" + (s.accepted ? "Upload replacement" : "Upload") + "</button>";
-      if (admin && (s.pending || s.accepted)) h += '<button class="btn-gray sm" data-act="view"' + at + ">View data</button>";
-      if (admin && s.pending) h += '<button class="btn-green sm" data-act="accept" data-id="' + s.pending.id + '">Accept</button><button class="sm danger" data-act="reject" data-id="' + s.pending.id + '">Reject</button>';
-      h += "</div></div>";
+  function homeCard(d) {
+    var allowed = canAct(d.id);
+    var h = '<div class="dept-card' + (allowed ? "" : " locked") + '"><div class="dept-head"><h3>' + esc(d.name) + '</h3><span class="badge' + (allowed ? " badge-on" : "") + '">' + (allowed ? "YOUR DEPARTMENT" : "LOCKED") + "</span></div>";
+    for (var y = 1; y <= S.years; y++) {
+      var active = S.ctx && S.ctx.dept.id === d.id && S.ctx.year === y;
+      h += '<div class="year-block' + (active ? " active" : "") + '"><div class="year-row"><div class="yr-label">Year ' + y + '</div><div class="yr-status">' + rowStatus(d, y, allowed) +
+           '</div><div class="yr-actions">' + rowActions(d, y, allowed) + "</div></div>" + (active ? '<div class="inline-editor"></div>' : "") + "</div>";
     }
     return h + "</div>";
   }
-
-  function render() {
-    var mine = profile.department_id;
-    var list = depts.slice().sort(function (a, b) { return ((b.id === mine) - (a.id === mine)) || a.name.localeCompare(b.name); });
-    $("portal-grid").innerHTML = list.map(card).join("");
+  function renderHome() {
+    var mine = S.profile.department_id;
+    var list = S.depts.slice().sort(function (a, b) { return ((b.id === mine) - (a.id === mine)) || a.name.localeCompare(b.name); });
+    $("portal-grid").innerHTML = list.map(homeCard).join("");
+    if (S.ctx) {
+      S.ctx.root = $("portal-grid").querySelector(".inline-editor");
+      if (S.ctx.root) renderEditor(S.ctx);
+    }
   }
 
-  async function renderStats() {
-    var r = await Promise.all([sb.rpc("kits_submission_totals"), sb.rpc("kits_generation_unlocked")]);
-    if (r[0].error) throw r[0].error;
-    var t = (r[0].data || [])[0] || { required_count: 0, accepted_count: 0, pending_count: 0, missing_count: 0 };
-    $("portal-accepted").textContent = t.accepted_count; $("portal-pending").textContent = t.pending_count;
-    $("portal-required").textContent = t.required_count; $("portal-missing").textContent = t.missing_count;
-    var open = r[1].data === true, el = $("portal-generation-lock");
-    el.className = "portal-lock" + (open ? " ready" : "");
-    el.textContent = open ? "All " + t.required_count + " required files are accepted. You can build the full college timetable."
-      : t.accepted_count + " of " + t.required_count + " files accepted. You can still build a timetable from the accepted files only (you will be warned).";
-  }
-
-  async function refresh() { await loadVersions(); render(); if (isAdminUser()) await renderStats(); }
-
-  // ----- Blank workbook -----
   function makeTemplate(d, y) {
-    if (typeof XLSX === "undefined") { feedback("The Excel library did not load. Connect to the internet and refresh the page.", false); return; }
+    if (typeof XLSX === "undefined") { fbF("The Excel library did not load. Connect to the internet and refresh the page.", false); return; }
     var wb = XLSX.utils.book_new();
     var guide = [
       ["KITS Timetable - blank workbook for " + d.name + ", Year " + y],
-      ["Fill the yellow-free sheets below. Do not rename sheets or change the column headings. Delete nothing; just add rows under the headings."],
+      ["Fill the sheets below. Do not rename sheets or change the column headings. Just add rows under the headings."],
       [""],
-      ["Sheets: Settings, Sections, Faculty, Subjects are required. Labs, Activities, Preferences are optional."],
-      ["Use Faculty ID, Section and Room names exactly the same everywhere (spelling matters; capitals do not)."],
-      ["When a cell takes several values (Faculty IDs, Preferred Days, Preferred Periods), separate them with ; for example F001;F002"],
+      ["Settings, Sections, Faculty, Subjects are required. Labs, Activities, Preferences are optional. Put all sections of the year in this one file."],
+      ["Teachers are written by NAME. Write each name the same way everywhere (Faculty sheet, Subjects, Labs, Preferences). Capitals, dots and Dr./Mr./Prof. are ignored."],
+      ["When a cell takes several values (Faculty Names in Labs, Preferred Days, Preferred Periods), separate them with ; for example Anitha;Meena"],
       ["Days: Mon, Tue, Wed, Thu, Fri, Sat. Periods are numbers. One period = one hour."],
       ["Lab Duration Hours is 2 or 3 and can be different for every lab. Hours Per Week must be a multiple of the duration."],
       ["Preferences Rule: Unavailable, Preferred Free, Max Per Day, Max In A Row. Priority: Mandatory or Preferred."],
       ["For Max Per Day and Max In A Row, type the limit in the Period column and leave Day empty."],
-      ["Shared teachers: give the teacher the SAME Faculty ID in every department's workbook."],
+      ["A teacher who works in two departments must be written with the SAME name in both workbooks."],
       ["See the Example sheet for one filled row of each sheet. The Example sheet is ignored when you upload."]
     ];
     var gs = XLSX.utils.aoa_to_sheet(guide); gs["!cols"] = [{ wch: 120 }];
     XLSX.utils.book_append_sheet(wb, gs, "Instructions");
-    Object.keys(SPEC).forEach(function (k) {
+    TABLES.forEach(function (k) {
       var spec = SPEC[k], head = Object.keys(spec.cols).map(function (c) { return spec.cols[c]; }), rows = [head];
       if (k === "settings") rows.push([d.name, String(y), "", "Mon-Sat", 6, 3]);
       var ws = XLSX.utils.aoa_to_sheet(rows); ws["!cols"] = head.map(function (h) { return { wch: Math.max(14, h.length + 4) }; });
@@ -423,130 +784,339 @@
     });
     var ex = XLSX.utils.aoa_to_sheet([
       ["Sections: Section | Strength | Classroom | Roll From | Roll To"], ["CSE-1A | 60 | A101 | 24KT1A0501 | 24KT1A0560"], [""],
-      ["Faculty: Faculty ID | Name | Home Department | Min Hours | Max Hours"], ["F001 | Rajendra Prasad | Mechanical | 18 | 23"], [""],
-      ["Subjects: Subject Code | Subject Name | Section | Faculty ID | Periods Per Week | Same-Time Group"], ["CS101 | Programming in C | CSE-1A | F001 | 4 | (empty)"], [""],
-      ["Labs: Lab Name | Room | Duration Hours | Section | Batch | Roll From | Roll To | Faculty IDs | Hours Per Week"], ["C Programming Lab | LAB-1 | 3 | CSE-1A | B1 | 24KT1A0501 | 24KT1A0530 | F001;F002 | 3"], [""],
+      ["Faculty: Name | Home Department | Min Hours | Max Hours"], ["Rajendra Prasad | Mechanical | 18 | 23"], [""],
+      ["Subjects: Subject Code | Subject Name | Section | Faculty Name | Periods Per Week | Same-Time Group"], ["CS101 | Programming in C | CSE-1A | Rajendra Prasad | 4 | (leave empty)"], [""],
+      ["Labs: Lab Name | Room | Duration Hours | Section | Batch | Roll From | Roll To | Faculty Names | Hours Per Week"], ["C Programming Lab | LAB-1 | 3 | CSE-1A | B1 | 24KT1A0501 | 24KT1A0530 | Rajendra Prasad;Anitha | 3"], [""],
       ["Activities: Activity | Section | Periods Per Week | Preferred Days | Preferred Periods"], ["Counselling | CSE-1A | 1 | Fri;Sat | 5;6"], [""],
-      ["Preferences: Faculty ID | Rule | Day | Period | Priority"], ["F001 | Unavailable | Mon | 1 | Mandatory"], ["F001 | Max Per Day | (empty) | 4 | Mandatory"]
+      ["Preferences: Faculty Name | Rule | Day | Period | Priority"], ["Rajendra Prasad | Unavailable | Mon | 1 | Mandatory"], ["Rajendra Prasad | Max Per Day | (leave empty) | 4 | Mandatory"]
     ]);
     ex["!cols"] = [{ wch: 110 }];
     XLSX.utils.book_append_sheet(wb, ex, "Example");
     XLSX.writeFile(wb, "KITS-" + d.code + "-Year" + y + "-blank-workbook.xlsx");
-    feedback("Blank workbook downloaded for " + d.name + ", Year " + y + ".", true);
+    fbF("Blank workbook downloaded for " + d.name + ", Year " + y + ".", true);
   }
 
-  // ----- Upload -----
+  function leaveOk() { return !S.ctx || !S.ctx.dirty || confirm("You have changes that are not saved. Leave without saving?"); }
+  function startEditor(d, y, model, filename, mode) {
+    S.ctx = newCtx(null, "f", d, y, mode || "edit", model, filename);
+    S.ctx.dirty = (mode || "edit") === "edit";
+    renderHome();
+    if (S.ctx.root) S.ctx.root.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
   async function processUpload(file) {
-    var d = depts.filter(function (x) { return x.id === target.d; })[0], y = target.y;
-    if (!canAct(d.id)) { feedback("You cannot upload for " + d.name + ".", false); return; }
-    if (typeof XLSX === "undefined") { feedback("The Excel reader did not load. Connect to the internet and refresh the page.", false); return; }
-    if (!/\.xlsx?$/i.test(file.name)) { feedback("Please upload the Excel workbook (.xlsx).", false); return; }
+    var t = S.target; if (!t) return;
+    var d = deptById(t.d), y = t.y;
+    if (!canAct(d.id)) { fbF("You cannot upload for " + d.name + ".", false); return; }
+    if (slot(d.id, y).pending) { fbF("A submission for Year " + y + " is waiting for administrator review. You can upload again after it is accepted or rejected.", false); return; }
+    if (typeof XLSX === "undefined") { fbF("The Excel reader did not load. Connect to the internet and refresh the page.", false); return; }
+    if (!/\.xlsx?$/i.test(file.name)) { fbF("Please choose the Excel workbook (.xlsx or .xls).", false); return; }
+    if (!leaveOk()) return;
     try {
-      feedback("Checking " + file.name + " ...", true);
       var wb = XLSX.read(await file.arrayBuffer(), { type: "array" }), sheets = {};
       wb.SheetNames.forEach(function (n) { sheets[n] = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, defval: "" }); });
-      var res = parseSubmission(sheets, d, y);
-      if (res.errors.length) { feedback("Not uploaded: " + res.errors.length + " problem(s) in " + file.name + ". Fix them and upload again.", false, res.errors); return; }
-      var r = await sb.rpc("kits_submit", { p_department: d.id, p_year: y, p_payload: res.payload, p_filename: file.name, p_note: ($("portal-note").value || "").trim() || null });
-      if (r.error) throw r.error;
-      await refresh();
-      var sum = res.payload.sections.length + " sections, " + res.payload.subjects.length + " subjects, " + res.payload.labs.length + " lab rows";
-      feedback(r.data && r.data.replacement
-        ? d.name + " Year " + y + ": the accepted file stays active. Your new file (" + sum + ") is waiting for administrator approval."
-        : d.name + " Year " + y + " submitted (" + sum + "). Waiting for administrator review.", true, res.warnings);
-    } catch (e) { feedback("Upload failed: " + (e.message || e), false); }
+      var m = modelFromSheets(sheets);
+      if (m.errors.length) { fbF("This file cannot be read: " + m.errors.length + " problem(s). Use the blank workbook for this year.", false, m.errors); return; }
+      var st = m.model.settings[0] || blankRow("settings");
+      if (str(st.department) === "") st.department = d.name;
+      else if (norm(st.department) !== norm(d.name) && norm(st.department) !== norm(d.code)) { fbF('This workbook is for "' + st.department + '", but you are in ' + d.name + ". Nothing was loaded.", false); return; }
+      if (str(st.year) === "") st.year = String(y);
+      else if (yearOf(st.year) !== y) { fbF('This workbook is for Year "' + st.year + '", but you pressed Upload on Year ' + y + ". Nothing was loaded.", false); return; }
+      if (!str(st.workingDays)) st.workingDays = "Mon-Sat";
+      m.model.settings = [st];
+      startEditor(d, y, m.model, file.name, "edit");
+      fbF("Loaded " + file.name + ". Open each section below, fix anything in red, tick the section, then submit.", true);
+    } catch (e) { fbF("Could not read that file: " + (e.message || e), false); }
   }
 
-  // ----- Admin actions -----
-  async function review(id, decision) {
-    if (!isAdminUser()) return;
-    var note = prompt(decision === "rejected" ? "Reason for rejection (required):" : "Optional note for the department:");
+  async function saveDraft() {
+    var c = S.ctx;
+    var r = await sb.rpc("kits_save_draft", { p_department: c.dept.id, p_year: c.year, p_payload: { draft: true, model: c.model, verified: c.verified, filename: c.filename } });
+    if (r.error) { fbF("Could not save the draft: " + r.error.message, false); return; }
+    c.dirty = false;
+    await loadVersions();
+    fbF("Draft saved. You can leave and continue later; it is not sent to the administrator.", true);
+  }
+  async function submitEditor() {
+    var c = S.ctx, d = c.dept, v = validateModel(c.model, d, c.year);
+    if (v.issues.length) { fbF("Fix the problems first.", false); refreshIssues(c); return; }
+    var note = (c.root.querySelector(".ed-note").value || "").trim() || null;
+    var r = await sb.rpc("kits_submit", { p_department: d.id, p_year: c.year, p_payload: v.payload, p_filename: c.filename || "edited on the website", p_note: note });
+    if (r.error) { fbF("Submit failed: " + r.error.message, false); await loadVersions(); return; }
+    var y = c.year; S.ctx = null;
+    await loadVersions(); renderHome();
+    fbF(r.data && r.data.replacement
+      ? d.name + " Year " + y + ": the accepted data stays active. Your new data is waiting for administrator approval."
+      : d.name + " Year " + y + " submitted. Waiting for administrator review.", true);
+  }
+
+  // Faculty see changes made by the administrator within seconds (and when they return to the tab)
+  async function pollFaculty() {
+    if (!S.profile || document.hidden || !ready()) return;
+    try {
+      var before = {}; S.versions.forEach(function (v) { before[v.id] = v.status; });
+      await loadVersions();
+      var notes = [];
+      S.versions.forEach(function (v) {
+        if (before[v.id] && before[v.id] !== v.status) {
+          if (v.status === "rejected") notes.push("Year " + v.academic_year + " was REJECTED: " + (v.review_note || "no reason given"));
+          if (v.status === "accepted") notes.push("Year " + v.academic_year + " was ACCEPTED.");
+        }
+      });
+      if (!S.ctx) renderHome();
+      if (notes.length) fbF("Update from the administrator: " + notes.join(" · "), notes.join("").indexOf("REJECTED") < 0);
+    } catch (e) { /* ignore; the next refresh will try again */ }
+  }
+  function startPolling() { if (S.timer) clearInterval(S.timer); S.timer = setInterval(pollFaculty, 10000); }
+
+  async function facultyClick(e) {
+    var b = e.target.closest("[data-act]");
+    if (!b || b.disabled || !S.profile) return;
+    var act = b.getAttribute("data-act"), id = b.getAttribute("data-id");
+    var did = b.getAttribute("data-d"), y = Number(b.getAttribute("data-y")), d = did ? deptById(did) : null;
+    try {
+      if (inCtx(S.ctx, b) && editorClick(S.ctx, act, b)) return;
+      if (act === "tpl" && d && canAct(did)) makeTemplate(d, y);
+      else if (act === "upload" && d && canAct(did)) {
+        if (slot(did, y).pending) { fbF("Waiting for administrator review. You can upload again after it is accepted or rejected.", false); return; }
+        if (!leaveOk()) return;
+        S.target = { d: did, y: y }; $("portal-file").value = ""; $("portal-file").click();
+      }
+      else if (act === "continue" && d && canAct(did)) {
+        if (!leaveOk()) return;
+        var p = await getPayload(id);
+        if (!p || !p.model) { fbF("This draft could not be read.", false); return; }
+        startEditor(d, y, p.model, p.filename, "edit"); S.ctx.verified = p.verified || {}; S.ctx.dirty = false; renderEditor(S.ctx);
+        fbF("Draft restored.", true);
+      }
+      else if (act === "discard" && d && canAct(did)) {
+        if (!confirm("Delete the saved draft for Year " + y + "? This cannot be undone.")) return;
+        var r = await sb.rpc("kits_discard_draft", { p_department: did, p_year: y });
+        if (r.error) { fbF(r.error.message, false); return; }
+        await loadVersions(); renderHome(); fbF("Draft deleted.", true);
+      }
+      else if ((act === "editcur" || act === "fixrej") && d && canAct(did)) {
+        if (!leaveOk()) return;
+        var v = S.versions.filter(function (x) { return x.id === id; })[0];
+        startEditor(d, y, modelFromPayload(await getPayload(id)), v ? v.source_filename : "", "edit");
+        fbF(act === "fixrej" ? "Loaded the rejected data. Correct it, tick the sections and submit again." : "Loaded the accepted data. Change what you need and submit; the accepted data stays active until the administrator approves.", true);
+      }
+      else if (act === "viewv" && d && canAct(did)) {
+        if (!leaveOk()) return;
+        var vv = S.versions.filter(function (x) { return x.id === id; })[0];
+        startEditor(d, y, modelFromPayload(await getPayload(id)), vv ? vv.source_filename : "", "view");
+      }
+      else if (act === "closeview") { S.ctx = null; renderHome(); }
+      else if (act === "save") await saveDraft();
+      else if (act === "submit") await submitEditor();
+      else if (act === "cancel") { if (!leaveOk()) return; S.ctx = null; renderHome(); }
+    } catch (err) { fbF(err.message || String(err), false); }
+  }
+
+  async function portalLogin() {
+    if (!ready()) { fbF("The cloud is not set up yet. Put the Supabase URL and key in script.js first.", false); return; }
+    var r = await sb.auth.signInWithPassword({ email: $("portal-email").value.trim(), password: $("portal-password").value });
+    if (r.error) { fbF(r.error.message, false); return; }
+    $("portal-password").value = "";
+    try { await loadProfile(); if (S.profile) fbF("Signed in.", true); }
+    catch (e) { await sb.auth.signOut(); fbF(e.message || String(e), false); }
+  }
+  async function portalLogout() {
+    if (!leaveOk()) return;
+    if (S.timer) clearInterval(S.timer);
+    if (ready()) await sb.auth.signOut();
+    S.profile = null; S.versions = []; S.ctx = null;
+    $("portal-grid").innerHTML = "";
+    $("portal-user").classList.add("hidden"); $("portal-auth").classList.remove("hidden");
+    if (typeof kitsRefreshRole === "function") await kitsRefreshRole();
+    if (typeof showPublished === "function") await showPublished();
+    fbF("Signed out.", true);
+  }
+
+  /* ====================== Administrator page ("Submitted Data") ====================== */
+  var A = { depts: [], versions: [], names: {}, years: 4, ctx: null, cur: null, timer: null, loaded: false };
+  var fbA = function (t, ok, l) { msg("adm-feedback", t, ok, l); };
+  var isAdminNow = function () { return typeof isAdmin !== "undefined" && isAdmin === true; };
+
+  async function adminLoad() {
+    if (!ready()) return;
+    if (!isAdminNow()) { fbA("Sign in as administrator on the Admin Login page to see the submitted data.", false); return; }
+    try {
+      var d = await loadDepts(); A.depts = d.depts; A.years = d.years;
+      var v = await sb.from("submission_versions").select(META).neq("status", "draft").order("submitted_at", { ascending: false });
+      if (v.error) throw v.error;
+      A.versions = v.data || [];
+      var u = await sb.from("user_profiles").select("user_id,display_name");
+      A.names = {}; (u.data || []).forEach(function (x) { A.names[x.user_id] = x.display_name; });
+      A.loaded = true;
+      fillFilters(); renderAdminTable(); await renderAdminStats();
+      if (!A.timer) A.timer = setInterval(function () { if (!document.hidden && isAdminNow() && !(A.ctx && A.ctx.dirty) && !$("page-adminsubs").classList.contains("hidden")) adminRefreshQuiet(); }, 30000);
+    } catch (e) { fbA("Could not load the submissions: " + (e.message || e), false); }
+  }
+  async function adminRefreshQuiet() {
+    try {
+      var v = await sb.from("submission_versions").select(META).neq("status", "draft").order("submitted_at", { ascending: false });
+      if (!v.error) { A.versions = v.data || []; renderAdminTable(); await renderAdminStats(); }
+    } catch (e) { /* try again next time */ }
+  }
+  async function renderAdminStats() {
+    var r = await Promise.all([sb.rpc("kits_submission_totals"), sb.rpc("kits_generation_unlocked")]);
+    if (r[0].error) throw r[0].error;
+    var t = (r[0].data || [])[0] || { required_count: 0, accepted_count: 0, pending_count: 0, missing_count: 0 };
+    $("adm-accepted").textContent = t.accepted_count; $("adm-pending").textContent = t.pending_count;
+    $("adm-required").textContent = t.required_count; $("adm-missing").textContent = t.missing_count;
+    var open = r[1].data === true, el = $("adm-lock");
+    el.className = "portal-lock" + (open ? " ready" : "");
+    el.textContent = open ? "All " + t.required_count + " required submissions are accepted. You can build the full college timetable."
+      : t.accepted_count + " of " + t.required_count + " submissions accepted. Only accepted submissions are used; you can still build from those (you will be warned).";
+  }
+  function fillFilters() {
+    var sel = $("adm-f-dept"), old = sel.value;
+    sel.innerHTML = '<option value="">All departments</option>' + A.depts.map(function (d) { return '<option value="' + d.id + '">' + esc(d.name) + "</option>"; }).join("");
+    sel.value = old;
+  }
+  function admRows() {
+    var rows = [], fd = $("adm-f-dept").value, fs = $("adm-f-status").value;
+    A.depts.slice().sort(function (a, b) { return a.name.localeCompare(b.name); }).forEach(function (d) {
+      if (fd && fd !== d.id) return;
+      for (var y = 1; y <= A.years; y++) {
+        var all = A.versions.filter(function (v) { return v.department_id === d.id && v.academic_year === y; });
+        var pick = function (st) { return latest(all.filter(function (v) { return v.status === st; })); };
+        var pend = pick("pending"), acc = pick("accepted"), rej = pick("rejected"), list = [];
+        if (pend) list.push({ v: pend, tag: acc ? "Replacement" : "" });
+        if (acc) list.push({ v: acc, tag: "" });
+        if (!pend && !acc && rej) list.push({ v: rej, tag: "" });
+        if (!list.length) list.push({ v: null });
+        list.forEach(function (x) {
+          var st = x.v ? x.v.status : "none";
+          if (fs && fs !== st) return;
+          rows.push({ d: d, y: y, v: x.v, tag: x.tag || "", st: st });
+        });
+      }
+    });
+    return rows;
+  }
+  function renderAdminTable() {
+    var rows = admRows();
+    var h = '<div class="table-wrap"><table class="mini adm-table"><tr><th>Department</th><th>Year</th><th>Uploaded</th><th>Submitted by</th><th>File</th><th>Status</th><th>Actions</th></tr>';
+    if (!rows.length) h += '<tr><td colspan="7">No submissions match this filter.</td></tr>';
+    rows.forEach(function (r) {
+      var v = r.v, label = { pending: "Pending", accepted: "Accepted", rejected: "Rejected", none: "Not submitted" }[r.st], cls = { pending: "st-wait", accepted: "st-ok", rejected: "st-bad", none: "st-none" }[r.st];
+      if (r.tag) label = "Replacement pending";
+      h += "<tr" + (A.cur && v && A.cur.id === v.id ? ' class="cur"' : "") + "><td>" + esc(r.d.name) + "</td><td>" + r.y + "</td><td>" + (v ? esc(fmtDT(v.submitted_at)) : "—") + "</td><td>" + (v ? esc(A.names[v.submitted_by] || "—") : "—") +
+           "</td><td>" + (v ? "v" + v.version_no + " · " + esc(v.source_filename || "") : "—") + '</td><td><span class="st ' + cls + '">' + label + "</span>" +
+           (v && v.status === "rejected" && v.review_note ? '<div class="reason">' + esc(v.review_note) + "</div>" : "") + "</td><td>";
+      if (v) {
+        h += '<button class="btn-gray sm" data-act="adm-open" data-id="' + v.id + '">Open</button>';
+        if (v.status === "pending") h += ' <button class="btn-green sm" data-act="adm-accept" data-id="' + v.id + '">Accept</button> <button class="sm danger" data-act="adm-reject" data-id="' + v.id + '">Reject</button>';
+      }
+      h += "</td></tr>";
+    });
+    $("adm-table").innerHTML = h + "</table></div>";
+  }
+
+  async function admReview(id, decision) {
+    if (!isAdminNow()) return;
+    if (A.ctx && A.ctx.dirty) { fbA("Save or cancel your corrections first.", false); return; }
+    var note = prompt(decision === "rejected" ? "Reason for rejection (required - the department will see it):" : "Optional note for the department:");
     if (note === null) return;
-    if (decision === "rejected" && !note.trim()) { feedback("A reason is required to reject.", false); return; }
+    if (decision === "rejected" && !note.trim()) { fbA("A reason is required to reject.", false); return; }
     var r = await sb.rpc("kits_review", { p_version: id, p_decision: decision, p_note: note.trim() || null });
-    if (r.error) { feedback(r.error.message, false); return; }
-    await refresh();
-    feedback("Submission " + decision + ".", true);
+    if (r.error) { fbA(r.error.message, false); return; }
+    await adminRefreshQuiet();
+    if (A.cur && A.cur.id === id) await admOpen(id);
+    fbA("Submission " + decision + ".", true);
   }
-
-  async function viewData(deptId, y) {
-    var s = slot({ id: deptId }, y), v = s.pending || s.accepted;
-    if (!v) return;
-    var r = await sb.from("submission_versions").select("payload,status,version_no,source_filename").eq("id", v.id).single();
-    if (r.error) { feedback(r.error.message, false); return; }
-    var p = r.data.payload, d = depts.filter(function (x) { return x.id === deptId; })[0];
-    function tbl(title, rows, cols) {
-      if (!rows.length) return "";
-      return "<h4>" + title + " (" + rows.length + ')</h4><div class="table-wrap"><table class="mini"><tr>' + cols.map(function (c) { return "<th>" + esc(c[1]) + "</th>"; }).join("") + "</tr>" +
-        rows.slice(0, 60).map(function (x) { return "<tr>" + cols.map(function (c) { var val = x[c[0]]; return "<td>" + esc(Array.isArray(val) ? val.join("; ") : val) + "</td>"; }).join("") + "</tr>"; }).join("") + "</table></div>";
+  async function admOpen(id) {
+    var v = A.versions.filter(function (x) { return x.id === id; })[0]; if (!v) return;
+    var d = A.depts.filter(function (x) { return x.id === v.department_id; })[0];
+    var p = await getPayload(id);
+    A.cur = { id: id, status: v.status, deptName: d.name, year: v.academic_year, v: v };
+    A.ctx = newCtx($("adm-editor"), "a", d, v.academic_year, "view", modelFromPayload(p), v.source_filename);
+    renderAdminDetail(); renderAdminTable();
+    $("adm-detail").classList.remove("hidden"); $("adm-detail").scrollIntoView({ behavior: "smooth" });
+  }
+  function renderAdminDetail() {
+    var c = A.cur, ctx = A.ctx, v = c.v;
+    var h = '<div class="viewer-head"><div><b>' + esc(c.deptName) + " · Year " + c.year + " · v" + v.version_no + " · " + esc(c.status.toUpperCase()) + "</b>" +
+      '<div class="hint">Submitted by ' + esc(A.names[v.submitted_by] || "—") + " on " + esc(fmtDT(v.submitted_at)) + (v.review_note ? " · Note: " + esc(v.review_note) : "") + '</div></div><div class="panel-actions">';
+    if (ctx.mode === "view") {
+      if (c.status === "pending") h += '<button class="btn-green sm" data-act="adm-accept" data-id="' + c.id + '">Accept</button><button class="sm danger" data-act="adm-reject" data-id="' + c.id + '">Reject</button>';
+      if (c.status === "pending" || c.status === "accepted") h += '<button class="btn-blue sm" data-act="adm-edit">Edit data</button>';
     }
-    var h = '<div class="viewer-head"><b>' + esc(d.name) + " Year " + y + " · " + esc(r.data.status.toUpperCase()) + " · v" + r.data.version_no + " · " + esc(r.data.source_filename || "") +
-      '</b><button class="btn-gray sm" data-act="closeview">Close</button></div>';
-    h += tbl("Sections", p.sections, [["name", "Section"], ["strength", "Strength"], ["room", "Classroom"]]);
-    h += tbl("Faculty", p.faculty, [["id", "ID"], ["name", "Name"], ["min", "Min"], ["max", "Max"]]);
-    h += tbl("Subjects", p.subjects, [["section", "Section"], ["name", "Subject"], ["facultyId", "Faculty"], ["periods", "Periods"]]);
-    h += tbl("Labs", p.labs, [["section", "Section"], ["name", "Lab"], ["batch", "Batch"], ["room", "Room"], ["duration", "Hours/block"], ["hours", "Hours/week"], ["facultyIds", "Faculty"]]);
-    h += tbl("Activities", p.activities, [["section", "Section"], ["name", "Activity"], ["periods", "Periods"], ["days", "Days"], ["periodPrefs", "Periods"]]);
-    h += tbl("Preferences", p.preferences, [["facultyId", "Faculty"], ["rule", "Rule"], ["day", "Day"], ["period", "Period"], ["limit", "Limit"], ["priority", "Priority"]]);
-    $("portal-viewer").innerHTML = h; $("portal-viewer").classList.remove("hidden");
-    $("portal-viewer").scrollIntoView({ behavior: "smooth" });
+    h += '<button class="btn-gray sm" data-act="adm-close">Close</button></div></div>';
+    $("adm-detail-head").innerHTML = h;
+    renderEditor(ctx);
+  }
+  async function admSave() {
+    var ctx = A.ctx, v = validateModel(ctx.model, ctx.dept, ctx.year);
+    if (v.issues.length) { fbA("Fix the problems first.", false); refreshIssues(ctx); return; }
+    var note = (ctx.root.querySelector(".ed-note").value || "").trim() || null;
+    var r = await sb.rpc("kits_admin_update_submission", { p_version: A.cur.id, p_payload: v.payload, p_note: note });
+    if (r.error) { fbA("Could not save the corrections: " + r.error.message, false); return; }
+    var id = A.cur.id; ctx.dirty = false;
+    await adminRefreshQuiet(); await admOpen(id);
+    fbA("Corrections saved. The department will see the corrected data.", true);
+  }
+  function admClose() {
+    if (A.ctx && A.ctx.dirty && !confirm("You have corrections that are not saved. Close without saving?")) return;
+    A.ctx = null; A.cur = null; $("adm-detail").classList.add("hidden"); renderAdminTable();
+  }
+  async function adminClick(e) {
+    var b = e.target.closest("[data-act]");
+    if (!b || b.disabled || !isAdminNow()) return;
+    var act = b.getAttribute("data-act"), id = b.getAttribute("data-id");
+    try {
+      if (inCtx(A.ctx, b) && editorClick(A.ctx, act, b)) return;
+      if (act === "adm-open") { if (A.ctx && A.ctx.dirty && !confirm("You have corrections that are not saved. Open another submission anyway?")) return; await admOpen(id); }
+      else if (act === "adm-accept") await admReview(id, "accepted");
+      else if (act === "adm-reject") await admReview(id, "rejected");
+      else if (act === "adm-edit") { A.ctx.mode = "admin"; A.ctx.dirty = false; A.ctx.init = false; renderAdminDetail(); }
+      else if (act === "adm-cancel") { if (A.ctx.dirty && !confirm("Discard your corrections?")) return; await admOpen(A.cur.id); }
+      else if (act === "adm-save") await admSave();
+      else if (act === "adm-close") admClose();
+      else if (act === "adm-refresh") { await adminLoad(); fbA("Refreshed.", true); }
+    } catch (err) { fbA(err.message || String(err), false); }
   }
 
   async function buildFromAccepted() {
-    if (!isAdminUser()) return;
+    if (!isAdminNow()) return;
     try {
+      var depts = A.depts.length ? A.depts : (await loadDepts()).depts;
       var r = await sb.from("submission_versions").select("department_id,academic_year,payload").eq("status", "accepted");
       if (r.error) throw r.error;
       var res = buildData(r.data || [], depts);
-      if (res.errors.length) { feedback("Cannot build the timetable yet:", false, res.errors); return; }
-      var d = res.data, total = depts.length * years;
-      var ok = confirm("Build the timetable from " + (r.data || []).length + " accepted file(s)" + ((r.data || []).length < total ? " (only " + (r.data || []).length + " of " + total + " required files are accepted)" : "") +
-        "?\n\n" + d.sections.length + " sections, " + d.teachers.length + " faculty.\nThis replaces the data and timetable currently in this browser. Download a backup first if you need it.");
+      if (res.errors.length) { fbA("Cannot build the timetable yet:", false, res.errors); return; }
+      var d = res.data, total = depts.length * (A.years || 4), n = (r.data || []).length;
+      var ok = confirm("Build the timetable from " + n + " accepted submission(s)" + (n < total ? " (only " + n + " of " + total + " are accepted)" : "") +
+        "?\n\n" + d.sections.length + " sections, " + d.teachers.length + " faculty.\nThis replaces the data and timetable currently in this browser.");
       if (!ok) return;
       kitsLoadData(d);
       showPage("generate");
       generate();
-      if (res.warnings.length) feedback("Built with notes:", true, res.warnings);
-    } catch (e) { feedback("Could not build: " + (e.message || e), false); }
-  }
-
-  // ----- Sign in / out -----
-  async function portalLogin() {
-    if (!ready()) { feedback("The cloud is not set up yet. Put the Supabase URL and key in script.js first.", false); return; }
-    var r = await sb.auth.signInWithPassword({ email: $("portal-email").value.trim(), password: $("portal-password").value });
-    if (r.error) { feedback(r.error.message, false); return; }
-    $("portal-password").value = "";
-    try { await loadProfile(); feedback("Signed in.", true); }
-    catch (e) { await sb.auth.signOut(); feedback(e.message || String(e), false); }
-  }
-  async function portalLogout() {
-    if (ready()) await sb.auth.signOut();
-    profile = null; versions = []; $("portal-grid").innerHTML = ""; $("portal-viewer").classList.add("hidden");
-    $("portal-user").classList.add("hidden"); $("portal-auth").classList.remove("hidden");
-    if (typeof kitsRefreshRole === "function") await kitsRefreshRole();
-    if (typeof showPublished === "function") await showPublished();
-    feedback("Signed out.", true);
+      if (res.warnings.length) fbA("Built with notes:", true, res.warnings);
+    } catch (e) { fbA("Could not build: " + (e.message || e), false); }
   }
 
   window.portalLogin = portalLogin; window.portalLogout = portalLogout; window.portalBuild = buildFromAccepted;
+  window.portalOnShow = function (name) {
+    if (name === "adminsubs") adminLoad();
+    else if (name === "submissions" && S.profile) pollFaculty();
+  };
 
   document.addEventListener("DOMContentLoaded", async function () {
-    $("portal-grid").addEventListener("click", function (e) {
-      var b = e.target.closest("button[data-act]");
-      if (!b || b.disabled || !profile) return;                // frozen buttons do nothing
-      var act = b.getAttribute("data-act"), did = b.getAttribute("data-d"), y = Number(b.getAttribute("data-y"));
-      var d = depts.filter(function (x) { return x.id === did; })[0];
-      if (act === "tpl" && d && canAct(did)) makeTemplate(d, y);
-      else if (act === "upload" && d && canAct(did)) { target = { d: did, y: y }; $("portal-file").value = ""; $("portal-file").click(); }
-      else if (act === "view") viewData(did, y);
-      else if (act === "accept") review(b.getAttribute("data-id"), "accepted");
-      else if (act === "reject") review(b.getAttribute("data-id"), "rejected");
-    });
-    $("portal-viewer").addEventListener("click", function (e) { if (e.target.closest('[data-act="closeview"]')) $("portal-viewer").classList.add("hidden"); });
-    $("portal-file").addEventListener("change", function (e) { var f = e.target.files[0]; if (f && target) processUpload(f); });
+    $("portal-user").addEventListener("click", facultyClick);
+    bindEditor($("portal-user"), function () { return S.ctx; });
+    $("page-adminsubs").addEventListener("click", adminClick);
+    bindEditor($("page-adminsubs"), function () { return A.ctx; });
+    $("adm-f-dept").addEventListener("change", renderAdminTable);
+    $("adm-f-status").addEventListener("change", renderAdminTable);
+    $("portal-file").addEventListener("change", function (e) { var f = e.target.files[0]; if (f && S.profile) processUpload(f); });
     $("portal-password").addEventListener("keydown", function (e) { if (e.key === "Enter") portalLogin(); });
+    window.addEventListener("beforeunload", function (e) { if ((S.ctx && S.ctx.dirty) || (A.ctx && A.ctx.dirty)) { e.preventDefault(); e.returnValue = ""; } });
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) { if (S.profile) pollFaculty(); if (isAdminNow() && A.loaded) adminRefreshQuiet(); } });
     if (!ready()) { $("portal-setup-note").classList.remove("hidden"); return; }
     try { var s = await sb.auth.getSession(); if (s.data.session) await loadProfile(); }
-    catch (e) { feedback(e.message || String(e), false); }
+    catch (err) { fbF(err.message || String(err), false); }
   });
 })(typeof window !== "undefined" ? window : globalThis);
