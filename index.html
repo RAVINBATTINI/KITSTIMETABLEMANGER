@@ -10,14 +10,77 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.9"></script>
 </head>
-<body>
+<body class="on-cover">
+
+<!-- ===== Cover page: the first thing visitors see ===== -->
+<div class="cover" id="cover">
+  <div class="cover-inner">
+    <div class="cover-logo-wrap"><img src="logo.png" class="cover-logo" alt="KITS logo" onerror="this.parentElement.style.display='none'"></div>
+    <div class="cover-eyebrow">KAMALA INSTITUTE OF TECHNOLOGY &amp; SCIENCE</div>
+    <h1 class="cover-title">KITS Timetable Planner</h1>
+    <p class="cover-tag">Plan, review and publish the college timetable in one place.</p>
+
+    <!-- Step 1: choose how to continue -->
+    <div id="cover-choose">
+      <p class="cover-prompt">Choose how you want to continue</p>
+      <div class="role-grid">
+        <button class="role-card" id="role-coordinator" onclick="coverChoose('coordinator')">
+          <span class="role-num">01</span>
+          <svg class="role-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 14l2 2 4-4"/></svg>
+          <span class="role-name">Coordinator login</span>
+          <span class="role-desc">Department coordinators. Upload your department's Excel data, check each section and submit it.</span>
+          <span class="role-cta">Sign in →</span>
+        </button>
+        <button class="role-card" id="role-admin" onclick="coverChoose('admin')">
+          <span class="role-num">02</span>
+          <svg class="role-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.2 7.8-8 9-4.8-1.2-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>
+          <span class="role-name">Administrator login</span>
+          <span class="role-desc">College administrators. Review submissions, build the timetable and publish it.</span>
+          <span class="role-cta">Sign in →</span>
+        </button>
+        <button class="role-card" id="role-student" onclick="coverChoose('student')">
+          <span class="role-num">03</span>
+          <svg class="role-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 9l10-5 10 5-10 5z"/><path d="M6 11v5c0 1.5 2.7 3 6 3s6-1.5 6-3v-5"/><path d="M22 9v6"/></svg>
+          <span class="role-name">Student / Faculty</span>
+          <span class="role-desc">No login needed. View the published timetable by section, faculty or room.</span>
+          <span class="role-cta">View timetable →</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Step 2: sign-in form for coordinator or administrator -->
+    <div id="cover-login" class="cover-login hidden">
+      <div class="cover-login-eyebrow" id="cover-login-eyebrow"></div>
+      <h2 id="cover-login-title">Sign in</h2>
+      <p class="cover-login-note" id="cover-login-note"></p>
+      <form id="cover-form" onsubmit="coverLoginSubmit(event)" autocomplete="on">
+        <label for="cover-email">Email</label>
+        <input id="cover-email" type="email" autocomplete="username" placeholder="name@college.edu" required>
+        <label for="cover-password">Password</label>
+        <div class="pw-row">
+          <input id="cover-password" type="password" autocomplete="current-password" placeholder="Password" required>
+          <button type="button" class="pw-toggle" id="cover-pw-toggle" onclick="coverTogglePw()">Show</button>
+        </div>
+        <p id="cover-error" class="cover-error" role="alert"></p>
+        <button type="submit" class="cover-submit" id="cover-submit">Sign in</button>
+        <button type="button" class="cover-back" onclick="coverBack()">← Back</button>
+      </form>
+    </div>
+
+    <p class="cover-foot">(UGC Autonomous Institution) · Singapur, Huzurabad, Karimnagar, Telangana – 505468</p>
+  </div>
+</div>
+
 <div class="app">
 
   <!-- ===== Side navigation ===== -->
   <aside class="sidebar" id="sidebar">
     <div class="side-brand">
       <img src="logo.png" class="emblem" alt="" onerror="this.style.display='none'">
-      <div><div class="side-title">KITS Timetable</div><div class="side-sub">PLANNER</div></div>
+      <div class="side-brand-text"><div class="side-title">KITS Timetable</div><div class="side-sub">PLANNER</div></div>
+      <button class="side-toggle" onclick="toggleSidebar()" aria-label="Close menu" title="Close menu">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="8" x2="20" y2="8"/><line x1="4" y1="16" x2="14" y2="16"/></svg>
+      </button>
     </div>
     <nav class="side-nav">
       <button id="nav-submissions" onclick="showPage('submissions')"><span>01</span> Submissions</button>
@@ -27,13 +90,16 @@
       <button id="nav-export" onclick="showPage('export')"><span>04</span> Export</button>
       <button id="nav-admin" onclick="showPage('admin')"><span>05</span> Admin Login</button>
     </nav>
+    <div class="side-user"><button class="side-leave" id="side-leave" onclick="kitsLeave()">Sign out</button></div>
     <div class="side-foot">Kamala Institute of Technology &amp; Science</div>
   </aside>
   <div class="side-shade" id="side-shade" onclick="toggleSidebar()"></div>
 
   <div class="content">
     <header class="topbar">
-      <button class="menu-btn" onclick="toggleSidebar()" aria-label="Open menu">☰</button>
+      <button class="menu-btn" onclick="toggleSidebar()" aria-label="Open menu" title="Open menu">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="8" x2="20" y2="8"/><line x1="4" y1="16" x2="14" y2="16"/></svg>
+      </button>
       <span>KITS Timetable Planner</span>
     </header>
 
@@ -86,14 +152,15 @@
           <h1>Submitted data</h1>
           <p class="lead">Everything the departments have submitted. Open a submission to check each section, correct it, then accept or reject it. Only accepted submissions are used to build the timetable.</p>
           <div class="portal-stats">
-            <div class="portal-stat"><b id="adm-accepted">0</b><span>Accepted</span></div>
-            <div class="portal-stat"><b id="adm-pending">0</b><span>Pending review</span></div>
-            <div class="portal-stat"><b id="adm-required">0</b><span>Required</span></div>
-            <div class="portal-stat"><b id="adm-missing">0</b><span>Not submitted</span></div>
+            <button type="button" class="portal-stat" data-act="adm-stat" data-kind="accepted"><b id="adm-accepted">0</b><span>Accepted</span><i>View list →</i></button>
+            <button type="button" class="portal-stat" data-act="adm-stat" data-kind="pending"><b id="adm-pending">0</b><span>Pending review</span><i>View list →</i></button>
+            <button type="button" class="portal-stat" data-act="adm-stat" data-kind="required"><b id="adm-required">0</b><span>Required</span><i>View list →</i></button>
+            <button type="button" class="portal-stat" data-act="adm-stat" data-kind="missing"><b id="adm-missing">0</b><span>Not submitted</span><i>View list →</i></button>
           </div>
           <div id="adm-lock" class="portal-lock"></div>
           <div class="form">
             <button class="gen-btn" onclick="portalBuild()">Build timetable from accepted submissions</button>
+            <button class="btn-green" id="adm-acceptall" data-act="adm-accept-all">Accept all pending</button>
             <button class="btn-gray" data-act="adm-refresh">Refresh</button>
           </div>
           <div id="adm-feedback" role="status"></div>
@@ -105,6 +172,16 @@
           <div id="adm-detail" class="portal-panel hidden">
             <div id="adm-detail-head"></div>
             <div id="adm-editor"></div>
+          </div>
+        </div>
+
+        <!-- Pop-up list opened from the number boxes -->
+        <div id="adm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="adm-modal-title">
+          <div class="modal-back" data-act="adm-modal-close"></div>
+          <div class="modal-box">
+            <div class="modal-head"><h2 id="adm-modal-title"></h2><button class="btn-gray sm" data-act="adm-modal-close">✕ Close</button></div>
+            <div id="adm-modal-actions" class="panel-actions"></div>
+            <div id="adm-modal-body"></div>
           </div>
         </div>
       </section>
