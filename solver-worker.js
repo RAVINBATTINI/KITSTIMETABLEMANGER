@@ -1,14 +1,30 @@
-/* KITS timetable solver.
-   Runs inside a Web Worker (solver-worker.js). If the browser cannot start a Worker (for example the page is opened
-   from file://), script.js loads this same file as a normal script and uses window.KITS_SOLVER instead.
+/* KITS timetable solver (solver-worker.js, version 7.1.0).
+   solver-worker_1.js is retired: it was an older copy with 32-bit period masks. Deploy only this file.
+
+   Runs inside a Web Worker. If the browser cannot start a Worker (for example the page is opened from file://),
+   script.js loads this same file as a normal script and uses window.KITS_SOLVER instead.
 
    Method: every class period / lab block / same-time group is a "unit". Rooms, sections and faculty are kept in
-   indexed occupancy arrays (slot = day * periods + period). The next unit placed is always the one with the fewest
-   legal slots left (MRV). When a unit has no legal slot, a one/two-class ejection repair is tried; if that fails the
-   attempt restarts with the stuck unit weighted higher (conflict-directed restarts). The final answer is re-verified
-   from scratch before it is returned. */
+   indexed occupancy arrays (slot = day * periods + period), with no bit masks, so any number of periods per day is exact.
+   The unit with the fewest legal slots left is placed next (MRV). When a unit has no legal slot, a one/two-class
+   ejection repair is tried; if that fails the attempt restarts with the stuck unit weighted higher. The final answer
+   is re-verified from scratch before it is returned.
+
+   Result contract (every result has: ok, status, seed, solverVersion, attempts, ms, notes, failures, groupsSplit, droppedFixed)
+     status "solved"        ok = true, placements:[{u,r,d,p}], violations:[] (script.js refuses a result with violations)
+     status "blocked"       a class has no legal slot at all (proved before searching), failures explain why
+     status "timeout"       time limit reached, NOT a proof of impossibility
+     status "stalled"       no improvement for many attempts, NOT a proof of impossibility
+     status "invalid_input" the data cannot be scheduled as given (failures list the problems)
+     status "cancelled"     only produced by the page-side runner
+
+   Worker messages: page -> worker {cmd:"solve", reqId, input}; worker -> page {type:"progress"|"done"|"error", reqId} (reqId is echoed unchanged,
+   the page ignores any answer for another request). A "fixed" entry is {section, room, teachers, day, period, len, subject, lab, activity, group}:
+   len (default 1) is the number of consecutive periods the locked block occupies, so 2- and 3-period labs reserve every period. */
 (function (root) {
   "use strict";
+
+  var SOLVER_VERSION = "7.1.0";
 
   function rng(seed) {
     var a = seed >>> 0;
@@ -19,22 +35,22 @@
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
   }
-  function pop(x) {
-    x = x - ((x >> 1) & 0x55555555);
-    x = (x & 0x33333333) + ((x >> 2) & 0x33333333);
-    return (((x + (x >> 4)) & 0x0F0F0F0F) * 0x01010101) >>> 24;
+  // Day shapes are read from the per-slot occupancy arrays (no bit masks), so any number of periods per day is exact.
+  // A "shape" is { n: classes that day, lo: first period, hi: last period }.
+  function gapsOf(n, lo, hi) { return n < 2 ? 0 : (hi - lo + 1) - n; }
+  function gapDeltaShape(n, lo, hi, p, len) {
+    var lo2 = n ? Math.min(lo, p) : p, hi2 = n ? Math.max(hi, p + len - 1) : p + len - 1;
+    return gapsOf(n + len, lo2, hi2) - gapsOf(n, lo, hi);
   }
-  function lowBit(m) { return 31 - Math.clz32(m & -m); }
-  function gapsOf(m) { var c = pop(m); return c < 2 ? 0 : (31 - Math.clz32(m)) - lowBit(m) + 1 - c; }
-  function gapDelta(m, p, len) { return gapsOf(m | (((1 << len) - 1) << p)) - gapsOf(m); }
 
+  function uniq(list) { var seen = Object.create(null); return list.filter(function (x) { if (seen[x]) return false; seen[x] = 1; return true; }); }
   function mkIds() { return { m: Object.create(null), names: [] }; }
   function idOf(o, k) { var v = o.m[k]; if (v === undefined) { v = o.names.length; o.m[k] = v; o.names.push(k); } return v; }
   function teachersOf(r) { return (r.teachers && r.teachers.length) ? r.teachers : (r.teacher ? [r.teacher] : []); }
 
   /* input: { dayNames, periods, lunch, requirements, fixed, prefs, timeLimitMs, seed }
      requirement: { section, subject, teachers, room, count, type, len, groupKey, prefDays, prefPeriods }
-     fixed:       { section, room, teachers, day, period, subject, lab, activity }   (locked classes: they only occupy slots)
+     fixed:       { section, room, teachers, day, period, len, subject, lab, activity, group }   (locked classes: they only occupy slots)
      yields progress objects; returns { ok, placements:[{u,r,d,p}], attempts, ms, notes, violations, failures } */
   function* solveGen(input) {
     var t0 = Date.now();
@@ -42,8 +58,35 @@
     var D = dayNames.length, P = input.periods, L = input.lunch || 0, S = D * P;
     var reqs = input.requirements || [], fixed = input.fixed || [], prefs = input.prefs || [];
     var deadline = t0 + (input.timeLimitMs || 30000);
-    var rand = rng(input.seed || 20240607);
-    var notes = [];
+    var seed = (Number(input.seed) >>> 0) || 20240607;
+    var rand = rng(seed);
+    var notes = [], groupsSplit = [], droppedFixed = [];
+    function finish(status, extra) {
+      var out = { ok: status === "solved", status: status, seed: seed, solverVersion: SOLVER_VERSION, attempts: 0, ms: Date.now() - t0,
+                  notes: notes, failures: [], groupsSplit: groupsSplit, droppedFixed: droppedFixed, total: 0 };
+      Object.keys(extra || {}).forEach(function (k) { out[k] = extra[k]; });
+      return out;
+    }
+    // ---------- input checks: refuse data that cannot be scheduled instead of quietly changing it ----------
+    var problems = [];
+    if (!(D >= 1)) problems.push("The week has no working days.");
+    if (!(P >= 1) || P !== Math.floor(P)) problems.push("Periods per day must be a whole number of at least 1.");
+    if (L < 0 || L !== Math.floor(L) || L >= P) { if (P >= 1) problems.push("Lunch must come after a period that exists (0 for no lunch, or a number below " + P + ")."); }
+    reqs.forEach(function (r, ri) {
+      var tag = (r && r.subject ? r.subject : "requirement " + (ri + 1)) + " (" + (r && r.section ? r.section : "no section") + ")";
+      if (!r || !r.section || !r.subject) { problems.push("Requirement " + (ri + 1) + " has no section or subject."); return; }
+      if (!(r.count >= 0) || r.count !== Math.floor(r.count)) { problems.push(tag + ": periods per week must be a whole number."); return; }
+      if (r.type === "Lab") {
+        var len = r.len || 2;
+        if (!(len >= 1) || len !== Math.floor(len)) problems.push(tag + ": lab duration must be a whole number.");
+        else if (r.count % len !== 0) problems.push(tag + ": " + r.count + " lab hours are not a multiple of the " + len + "-hour duration.");
+        else if (len > P) problems.push(tag + ": a " + len + "-period lab does not fit in a " + P + "-period day.");
+      }
+    });
+    (input.prefs || []).forEach(function (pf) {
+      if (pf && pf.day && dayNames.indexOf(pf.day) < 0) notes.push("A rule for " + pf.teacher + " names the day \"" + pf.day + "\", which is not a working day, so that rule was ignored.");
+    });
+    if (problems.length) return finish("invalid_input", { failures: problems.slice(0, 25) });
     var SEC = mkIds(), ROOM = mkIds(), TCH = mkIds(), SUB = mkIds();
     function dayIdx(d) { return dayNames.indexOf(d); }
 
@@ -80,6 +123,7 @@
       var label = reqs[list[0]].group || g;
       if (list.length > 1 && clash) {
         notes.push('Same-time group "' + label + '": two members share a faculty member, so they cannot run together. They are scheduled separately.');
+        groupsSplit.push(label);
         list.forEach(function (ri) { for (i = 0; i < reqs[ri].count; i++) units.push({ members: [mkMember(ri, 1)], len: 1, kind: "theory" }); });
         return;
       }
@@ -90,11 +134,41 @@
       }
     });
     var U = units.length;
-    var fixedRows = fixed.map(function (f) {
+    var fixedRows = [], fixedSeen = Object.create(null), fixedDupes = 0;
+    fixed.forEach(function (f) {
+      var d = dayIdx(f.day), p = f.period, flen = (f.len === undefined || f.len === null) ? 1 : f.len;
+      if (!f.section || d < 0 || !(p >= 0 && p < P) || p !== Math.floor(p)) {
+        droppedFixed.push('Locked class "' + (f.subject || "?") + '" (' + (f.section || "no section") + ") on " + f.day + " period " + (p + 1) + " is outside the current week grid.");
+        return;
+      }
+      if (!(flen >= 1) || flen !== Math.floor(flen) || p + flen > P) {
+        droppedFixed.push('Locked class "' + (f.subject || "?") + '" (' + f.section + ") on " + f.day + " period " + (p + 1) + " lasts " + flen + " periods, which does not fit the " + P + "-period day.");
+        return;
+      }
       var ts = []; teachersOf(f).forEach(function (t) { var i = idOf(TCH, t); if (ts.indexOf(i) < 0) ts.push(i); });
-      return { sec: idOf(SEC, f.section), room: f.room ? idOf(ROOM, f.room) : -1, ts: ts, len: 1, sub: idOf(SUB, f.subject || ""), act: !!f.activity, lab: !!f.lab,
-               d: dayIdx(f.day), p: f.period };
-    }).filter(function (f) { return f.d >= 0 && f.p >= 0 && f.p < P; });
+      var row = { sec: idOf(SEC, f.section), room: f.room ? idOf(ROOM, f.room) : -1, ts: ts, len: flen, sub: idOf(SUB, f.subject || ""), act: !!f.activity, lab: !!f.lab, d: d, p: p };
+      var fk = [row.sec, row.room, ts.slice().sort().join(","), d, p, flen, row.sub, row.act ? 1 : 0, row.lab ? 1 : 0].join("|");
+      if (fixedSeen[fk]) { fixedDupes++; return; }          // the same locked block listed twice is counted once
+      fixedSeen[fk] = 1;
+      fixedRows.push(row);
+    });
+    if (droppedFixed.length) return finish("invalid_input", { failures: droppedFixed.slice(0, 25), total: U });
+    if (fixedDupes) notes.push(fixedDupes + " duplicate locked class entries were counted once.");
+    // two different locked blocks that already share a section, room or faculty member in one period cannot be made clash-free by any search
+    var fixedClash = [], fixedOwner = Object.create(null);
+    fixedRows.forEach(function (f, fi) {
+      for (var k = 0; k < f.len; k++) {
+        var s = f.d * P + f.p + k, where = dayNames[f.d] + " period " + (f.p + k + 1), keys = [["S", f.sec, "section " + SEC.names[f.sec]]];
+        if (f.room >= 0) keys.push(["R", f.room, "room " + ROOM.names[f.room]]);
+        f.ts.forEach(function (t) { keys.push(["T", t, TCH.names[t]]); });
+        keys.forEach(function (kk) {
+          var key = kk[0] + ":" + kk[1] + ":" + s, o = fixedOwner[key];
+          if (o !== undefined && o !== fi) { if (fixedClash.length < 25) fixedClash.push("Locked classes already clash: " + kk[2] + " is booked twice on " + where + " (" + (SUB.names[fixedRows[o].sub] || "?") + " and " + (SUB.names[f.sub] || "?") + ")."); }
+          else fixedOwner[key] = fi;
+        });
+      }
+    });
+    if (fixedClash.length) return finish("invalid_input", { failures: uniq(fixedClash), total: U });
     var nSec = SEC.names.length, nRoom = ROOM.names.length, nT = TCH.names.length, nSub = Math.max(1, SUB.names.length);
 
     // adjacency
@@ -127,57 +201,58 @@
         if (soft) rowSoft[t] = Math.min(rowSoft[t], pf.limit); else rowHard[t] = Math.min(rowHard[t], pf.limit);
       }
     });
-    function runBest(mask) {
-      var run = 0, best = 0;
-      for (var i = 0; i < P; i++) {
+    var who = -1;
+    // longest run of consecutive periods for faculty t on `day` if a block (p, len) were added; lunch breaks a run
+    function runWith(t, day, p, len) {
+      var run = 0, best = 0, base = t * S + day * P, i, taken;
+      for (i = 0; i < P; i++) {
         if (L > 0 && i === L) run = 0;
-        if (mask & (1 << i)) { run++; if (run > best) best = run; } else run = 0;
+        taken = occT[base + i] !== -1 || (i >= p && i < p + len);
+        if (taken) { run++; if (run > best) best = run; } else run = 0;
       }
       return best;
     }
-    var who = -1;
+    function countT(t, day) {
+      var n = 0, base = t * S + day * P, i;
+      for (i = 0; i < P; i++) if (occT[base + i] !== -1) n++;
+      return n;
+    }
     function hardRule(t, day, p, len) {
       var s = t * S + day * P + p, k;
       for (k = 0; k < len; k++) if (tHard[s + k]) return true;
-      var mask = tMask[t * D + day], m2 = mask | (((1 << len) - 1) << p);
-      if (dayHard[t] < 99 && pop(mask) + len > dayHard[t]) return true;
-      if (rowHard[t] < 99 && runBest(m2) > rowHard[t]) return true;
+      if (dayHard[t] < 99 && countT(t, day) + len > dayHard[t]) return true;
+      if (rowHard[t] < 99 && runWith(t, day, p, len) > rowHard[t]) return true;
       return false;
     }
     function softCount(t, day, p, len) {
       var s = t * S + day * P + p, k, c = 0;
       for (k = 0; k < len; k++) if (tSoft[s + k]) { c++; break; }
-      var mask = tMask[t * D + day], m2 = mask | (((1 << len) - 1) << p);
-      if (daySoft[t] < 99 && pop(mask) + len > daySoft[t]) c++;
-      if (rowSoft[t] < 99 && runBest(m2) > rowSoft[t]) c++;
+      if (daySoft[t] < 99 && countT(t, day) + len > daySoft[t]) c++;
+      if (rowSoft[t] < 99 && runWith(t, day, p, len) > rowSoft[t]) c++;
       return c;
     }
 
     // ---------- state ----------
     var occSec = new Int32Array(nSec * S + 1), occRoom = new Int32Array(nRoom * S + 1), occT = new Int32Array(nT * S + 1);
-    var secMask = new Int32Array(nSec * D + 1), tMask = new Int32Array(nT * D + 1), secCnt = new Uint8Array(nSec * S + 1), secLab = new Uint8Array(nSec * D + 1);
+    var secCnt = new Uint8Array(nSec * S + 1), secLab = new Uint8Array(nSec * D + 1);
     var ssd = new Uint8Array(nSec * nSub * D + 1);
     var placed = new Uint8Array(U), posDay = new Int32Array(U), posP = new Int32Array(U), dom = new Int16Array(U);
     var weight = new Float32Array(U), ejectCount = new Uint16Array(U), tie = new Float32Array(U), stamp = new Int32Array(U), stampNo = 0;
 
     function applyMember(m, uid, day, p, sign) {
-      var k, s, i, ci, bit;
+      var k, s, i;
       for (k = 0; k < m.len; k++) {
-        s = day * P + p + k; bit = 1 << (p + k);
+        s = day * P + p + k;
         occSec[m.sec * S + s] = sign > 0 ? uid : -1;
         if (m.room >= 0) occRoom[m.room * S + s] = sign > 0 ? uid : -1;
-        for (i = 0; i < m.ts.length; i++) { occT[m.ts[i] * S + s] = sign > 0 ? uid : -1; tMask[m.ts[i] * D + day] ^= bit; }
+        for (i = 0; i < m.ts.length; i++) occT[m.ts[i] * S + s] = sign > 0 ? uid : -1;
         ssd[(m.sec * nSub + m.sub) * D + day] += sign;
-        if (!m.act) {
-          ci = m.sec * S + s; secCnt[ci] += sign;
-          if (sign > 0 && secCnt[ci] === 1) secMask[m.sec * D + day] |= bit;
-          else if (sign < 0 && secCnt[ci] === 0) secMask[m.sec * D + day] &= ~bit;
-        }
+        if (!m.act) secCnt[m.sec * S + s] += sign;
       }
       if (m.lab) secLab[m.sec * D + day] += sign;
     }
     function resetState() {
-      occSec.fill(-1); occRoom.fill(-1); occT.fill(-1); secMask.fill(0); tMask.fill(0); secCnt.fill(0); secLab.fill(0); ssd.fill(0);
+      occSec.fill(-1); occRoom.fill(-1); occT.fill(-1); secCnt.fill(0); secLab.fill(0); ssd.fill(0);
       placed.fill(0); ejectCount.fill(0);
       fixedRows.forEach(function (f) { applyMember(f, -2, f.d, f.p, 1); });
     }
@@ -213,8 +288,17 @@
       for (day = 0; day < D; day++) for (p = 0; p + un.len <= P; p++) if (check(un, day, p) === 0) c++;
       return c;
     }
+    var shN = 0, shLo = 0, shHi = 0;
+    function shapeOf(arr, base, section) {                 // reads one day of a section (class counts) or a faculty member (owners)
+      var i, on;
+      shN = 0; shLo = 0; shHi = -1;
+      for (i = 0; i < P; i++) {
+        on = section ? arr[base + i] > 0 : arr[base + i] !== -1;
+        if (on) { if (!shN) shLo = i; shHi = i; shN++; }
+      }
+    }
     function score(un, day, p) {
-      var cost = 0, len = un.len, mi, m, mine, i, t, tm;
+      var cost = 0, len = un.len, mi, m, i, t;
       for (mi = 0; mi < un.members.length; mi++) {
         m = un.members[mi];
         cost += ssd[(m.sec * nSub + m.sub) * D + day] * 100;
@@ -223,12 +307,13 @@
           if (m.prefPeriods.length && m.prefPeriods.indexOf(p + 1) < 0) cost += 60;
           continue;
         }
-        mine = secMask[m.sec * D + day];
-        cost += pop(mine) * 20 + gapDelta(mine, p, len) * 30 + (mine === 0 ? p * 8 : 0) + p * 3;
+        shapeOf(secCnt, m.sec * S + day * P, true);
+        cost += shN * 20 + gapDeltaShape(shN, shLo, shHi, p, len) * 30 + (shN === 0 ? p * 8 : 0) + p * 3;
         for (i = 0; i < m.ts.length; i++) {
-          t = m.ts[i]; tm = tMask[t * D + day];
-          cost += pop(tm) * 2;
-          if (tm) cost += gapDelta(tm, p, len) * 4;
+          t = m.ts[i];
+          shapeOf(occT, t * S + day * P, false);
+          cost += shN * 2;
+          if (shN) cost += gapDeltaShape(shN, shLo, shHi, p, len) * 4;
           cost += softCount(t, day, p, len) * 40;
         }
       }
@@ -329,16 +414,27 @@
       return r.subject + " (" + r.section + (un.kind === "lab" ? ", " + un.len + "-period lab" : "") + (un.group ? ", group " + un.group : "") + "): no free slot. " + (parts.join("; ") || "no legal slot exists");
     }
 
+    // ---------- a class with no legal slot at all can never be placed: say so before searching ----------
+    resetState();
+    var impossible = [], domInit = new Int16Array(U);
+    // Right after resetState() the board holds only the (already validated) locked blocks, and domCount() reads nothing but the board and the fixed
+    // input rules, so these counts are identical at the start of every attempt (seed, jitter, weights and ordering never enter domCount).
+    for (i = 0; i < U; i++) { domInit[i] = domCount(units[i]); if (domInit[i] === 0) impossible.push(i); }
+    if (impossible.length) {
+      return finish("blocked", { failures: uniq(impossible.map(explain)).slice(0, 12), unplacedCount: impossible.length, bestPlaced: 0, total: U });
+    }
+
     // ---------- search ----------
     var best = { placed: -1, failures: [] };
-    var attempts = 0, iter = 0, maxAttempts = input.maxAttempts || 100000;
+    var attempts = 0, iter = 0, maxAttempts = input.maxAttempts || 100000, stallLimit = input.stallAttempts || 20000, lastImprove = 0;
     var result = null;
 
-    while (!result && attempts < maxAttempts && Date.now() < deadline) {
+    while (!result && attempts < maxAttempts && attempts - lastImprove < stallLimit && Date.now() < deadline) {
       attempts++;
       resetState();
       var jit = attempts === 1 ? 0.5 : Math.min(40, 2 + attempts * 1.5), ejects = 0, budget = Math.max(50, U), placedN = 0, stuck = -1, timedOut = false;
-      for (i = 0; i < U; i++) { tie[i] = rand() * 0.0009 - units[i].len * 0.01 - units[i].members.length * 0.001; dom[i] = domCount(units[i]); }
+      for (i = 0; i < U; i++) tie[i] = rand() * 0.0009 - units[i].len * 0.01 - units[i].members.length * 0.001;
+      dom.set(domInit);
       while (placedN < U) {
         if ((++iter & 63) === 0) {
           if (Date.now() > deadline) { timedOut = true; break; }
@@ -366,11 +462,11 @@
       }
       if (stuck >= 0) weight[stuck] += 1;
       if (placedN > best.placed) {
-        best.placed = placedN;
+        best.placed = placedN; lastImprove = attempts;
         var un2 = [];
         for (i = 0; i < U; i++) if (!placed[i]) un2.push(i);
         var rest = un2.filter(function (x) { return x !== stuck; });
-        best.failures = (stuck >= 0 ? [stuck] : []).concat(rest).slice(0, 12).map(explain);
+        best.failures = uniq((stuck >= 0 ? [stuck] : []).concat(rest).map(explain)).slice(0, 12);
         best.unplaced = un2.length;
       }
       if (timedOut) break;
@@ -379,8 +475,14 @@
 
     var ms = Date.now() - t0;
     if (!result) {
-      return { ok: false, attempts: attempts, ms: ms, notes: notes, total: U, bestPlaced: best.placed, unplacedCount: best.unplaced == null ? U : best.unplaced, failures: best.failures,
-               timedOut: Date.now() >= deadline };
+      if (!best.failures.length) {
+        var left = [];
+        for (i = 0; i < U; i++) if (!placed[i]) left.push(i);
+        best.failures = uniq((left.length ? left : [0]).map(explain)).slice(0, 12);
+      }
+      var timedOutNow = Date.now() >= deadline;
+      return finish(timedOutNow ? "timeout" : "stalled", { attempts: attempts, total: U, bestPlaced: best.placed, unplacedCount: best.unplaced == null ? U : best.unplaced,
+                     failures: best.failures, timedOut: timedOutNow });
     }
 
     // ---------- independent verification ----------
@@ -390,8 +492,10 @@
       if (o !== undefined && o !== owner) { if (bad.length < 25) bad.push(text); } else seen[k] = owner;
     }
     fixedRows.forEach(function (f) {
-      var s = f.d * P + f.p;
-      claim("S", f.sec, s, -2, ""); if (f.room >= 0) claim("R", f.room, s, -2, ""); f.ts.forEach(function (t) { claim("T", t, s, -2, ""); });
+      for (var fk2 = 0; fk2 < f.len; fk2++) {
+        var s = f.d * P + f.p + fk2;
+        claim("S", f.sec, s, -2, ""); if (f.room >= 0) claim("R", f.room, s, -2, ""); f.ts.forEach(function (t) { claim("T", t, s, -2, ""); });
+      }
     });
     result.placements.forEach(function (pl) {
       var un = units[pl.u], m = un.members.filter(function (x) { return x.ri === pl.r; })[0], k, s;
@@ -409,8 +513,7 @@
       var expect = (r.type === "Lab") ? Math.floor(r.count / (r.len || 2)) * (r.len || 2) : r.count;
       if (cover[ri] !== expect) bad.push(r.subject + " (" + r.section + "): placed " + cover[ri] + " of " + expect + " periods");
     });
-    result.attempts = attempts; result.ms = ms; result.notes = notes; result.violations = bad; result.total = U;
-    return result;
+    return finish("solved", { placements: result.placements, attempts: attempts, ms: ms, violations: bad, total: U });
   }
 
   function runSync(input, onProgress) {
@@ -422,7 +525,7 @@
     return new Promise(function (resolve) {
       var g = solveGen(input);
       (function step() {
-        if (isCancelled && isCancelled()) { resolve({ ok: false, cancelled: true }); return; }
+        if (isCancelled && isCancelled()) { resolve({ ok: false, status: "cancelled", cancelled: true, seed: (Number(input.seed) >>> 0) || 20240607, solverVersion: SOLVER_VERSION, notes: [], failures: [], groupsSplit: [], droppedFixed: [] }); return; }
         var t = Date.now(), r;
         do {
           r = g.next();
@@ -434,21 +537,22 @@
     });
   }
 
-  root.KITS_SOLVER = { solve: runSync, solveAsync: runAsync };
+  root.KITS_SOLVER = { solve: runSync, solveAsync: runAsync, version: SOLVER_VERSION };
   if (typeof module !== "undefined" && module.exports) module.exports = root.KITS_SOLVER;   // lets tests run it in Node
 
   if (typeof WorkerGlobalScope !== "undefined" && typeof self !== "undefined" && self instanceof WorkerGlobalScope) {
     self.onmessage = function (e) {
       var msg = e.data;
-      if (!msg || msg.cmd !== "solve") return;
-      var last = 0, out;
+      if (msg && msg.cmd === "ping") { self.postMessage({ type: "ready", version: SOLVER_VERSION }); return; }
+      if (!msg || msg.cmd !== "solve" || !msg.input) return;
+      var reqId = msg.reqId, last = 0, out;                     // reqId is echoed on every answer so the page can reject answers for another request
       try {
-        out = runSync(msg.input, function (info) { var now = Date.now(); if (now - last > 250) { last = now; self.postMessage({ type: "progress", info: info }); } });
+        out = runSync(msg.input, function (info) { var now = Date.now(); if (now - last > 250) { last = now; self.postMessage({ type: "progress", reqId: reqId, info: info }); } });
       } catch (err) {
-        self.postMessage({ type: "error", message: String(err && err.message || err) });
+        self.postMessage({ type: "error", reqId: reqId, message: String(err && err.message || err) });
         return;
       }
-      self.postMessage({ type: "done", result: out });
+      self.postMessage({ type: "done", reqId: reqId, result: out });
     };
   }
 })(typeof self !== "undefined" ? self : this);

@@ -1,4 +1,4 @@
-/* KITS department submissions (v6).
+/* KITS department submissions (v8: every read and write is scoped by (year, semester); RPC list is in script.js).
    Part 1 (top): pure functions - read a workbook into an editable model, validate it, merge accepted submissions.
    Part 2: Faculty page ("Submissions") and Administrator page ("Submitted Data").
    Uses SheetJS (XLSX) and the Supabase client `sb` from script.js. Faculty are identified by NAME. */
@@ -33,6 +33,13 @@
   function norm(s) { return String(s == null ? "" : s).toLowerCase().replace(/[^a-z0-9]/g, ""); }
   function str(v) { return v == null ? "" : String(v).trim(); }
   function toInt(v) { var s = str(v); return /^\d+(\.0+)?$/.test(s) ? parseInt(s, 10) : NaN; }
+  // Semester is 1 or 2 only. "Odd", "Even", "3" and blanks are NOT guessed: they return null.
+  function parseSemester(v) {
+    var s = str(v).toLowerCase();
+    var m = /^(?:sem(?:ester)?[\s._-]*)?(1|2|i|ii)(?:\.0+)?$/.exec(s);
+    if (!m) return null;
+    return (m[1] === "1" || m[1] === "i") ? 1 : 2;
+  }
   function splitList(v) { return str(v).split(/[;,]/).map(function (x) { return x.trim(); }).filter(Boolean); }
   function splitNames(v) { return str(v).split(/[;\n]/).map(function (x) { return x.trim(); }).filter(Boolean); }
   // Faculty are matched by name: capitals, dots, extra spaces and titles (Dr., Mr., Prof.) are ignored.
@@ -91,7 +98,7 @@
     });
   }
 
-  function validateModel(model, dept, year) {
+  function validateModel(model, dept, year, semester) {
     var issues = [], warnings = [];
     function bad(t, i, msg, section) { issues.push({ t: t, i: i, msg: msg, section: section == null ? null : section }); }
 
@@ -109,6 +116,12 @@
     var d1 = norm(st.department);
     if (d1 !== norm(dept.name) && d1 !== norm(dept.code)) bad("settings", 0, 'Department is "' + st.department + '" but you are uploading for ' + dept.name + ".");
     if (yearOf(st.year) !== year) bad("settings", 0, 'Year is "' + st.year + '" but you are uploading for Year ' + year + ".");
+    var semWant = (semester === 1 || semester === 2) ? semester : null, semHave = null;
+    if (str(st.semester) !== "") {
+      semHave = parseSemester(st.semester);
+      if (semHave === null) bad("settings", 0, 'Semester must be 1 or 2 (found "' + st.semester + '"). Odd/Even or other words are not accepted.');
+      else if (semWant !== null && semHave !== semWant) bad("settings", 0, 'Semester is "' + st.semester + '" but you are working on Semester ' + semWant + ".");
+    }
     var P = toInt(st.periods), L = toInt(st.lunch);
     if (!(P >= 1 && P <= 10)) bad("settings", 0, "Periods Per Day must be a number from 1 to 10.");
     else if (!(L >= 0 && L < P)) bad("settings", 0, "Lunch After Period must be 0 (no lunch) or a period before the last one.");
@@ -141,6 +154,15 @@
       facMap[k] = r.name; facIdx[k] = x.i; faculty.push({ name: r.name, home: r.home, min: mn, max: mx });
     });
     if (!faculty.length) bad("faculty", -1, "Add at least one faculty member.");
+    (function () {                                   // names that look like the same person written two ways (a warning only)
+      var ks = Object.keys(facMap), shown = 0;
+      for (var a = 0; a < ks.length && shown < 5; a++) for (var b2 = a + 1; b2 < ks.length && shown < 5; b2++) {
+        var wa = ks[a].split(" ").sort(), wb = ks[b2].split(" ").sort(), small = wa.length < wb.length ? wa : wb, big = wa.length < wb.length ? wb : wa;
+        if (wa.join(" ") === wb.join(" ") || (wa.length !== wb.length && small.every(function (w) { return big.indexOf(w) >= 0; }))) {
+          warnings.push('"' + facMap[ks[a]] + '" and "' + facMap[ks[b2]] + '" may be the same person. If so, write the name the same way everywhere.'); shown++;
+        }
+      }
+    })();
     function fac(v) { return facMap[nameKey(v)]; }
 
     var secLoad = {}, facLoad = {}, labBlocks = {};
@@ -231,7 +253,7 @@
 
     return { issues: [], warnings: warnings, payload: {
       version: 2,
-      settings: { department: dept.name, year: year, semester: st.semester, periods: P, lunch: L },
+      settings: { department: dept.name, year: year, semester: semHave || semWant || st.semester, periods: P, lunch: L },
       sections: sections, faculty: faculty, subjects: subjects, labs: labs, activities: activities, preferences: preferences } };
   }
 
@@ -241,10 +263,10 @@
   }
 
   // Quick check used by tests: workbook rows -> errors list + payload
-  function parseSubmission(sheets, dept, year) {
+  function parseSubmission(sheets, dept, year, semester) {
     var m = modelFromSheets(sheets);
     if (m.errors.length) return { errors: m.errors, warnings: [] };
-    var v = validateModel(m.model, dept, year);
+    var v = validateModel(m.model, dept, year, semester);
     return { errors: v.issues.map(issueText), warnings: v.warnings, payload: v.payload || undefined };
   }
 
@@ -282,8 +304,9 @@
 
   // ---- Merge accepted submissions into the data the timetable generator uses ----
   // accepted: [{department_id, academic_year, payload}], depts: [{id, code, name}]
-  function buildData(accepted0, depts) {
+  function buildData(accepted0, depts, semester) {
     var errors = [], warnings = [];
+    var sem = (semester === 1 || semester === 2) ? semester : null;      // never defaulted: the caller must say which semester
     if (!accepted0 || !accepted0.length) return { errors: ["No accepted submissions yet."], warnings: [] };
     var accepted = accepted0.map(function (a) { return { department_id: a.department_id, academic_year: a.academic_year, payload: upgradePayload(a.payload) }; });
     var deptOf = {}; depts.forEach(function (d) { deptOf[d.id] = d; });
@@ -294,6 +317,7 @@
     var P = subs[0].payload.settings.periods, L = subs[0].payload.settings.lunch;
     subs.forEach(function (s) {
       var x = s.payload.settings;
+      if (!(x.periods >= 1 && x.periods <= 10 && x.periods === Math.floor(x.periods))) errors.push(x.department + " Year " + s.academic_year + ": Periods Per Day must be a whole number from 1 to 10 (found " + x.periods + ").");
       if (x.periods !== P || x.lunch !== L) errors.push(x.department + " Year " + s.academic_year + ": periods/lunch (" + x.periods + "/" + x.lunch + ") differ from the others (" + P + "/" + L + ").");
     });
     if (errors.length) return { errors: errors, warnings: warnings };
@@ -307,7 +331,7 @@
         var k = nameKey(f.name);
         if (!fac[k]) fac[k] = { name: f.name, min: null, max: null, depts: {}, src: [], conflict: null };
         fac[k].depts[s.department_id] = 1;
-        fac[k].src.push({ dept: deptName(s), year: s.academic_year, min: f.min, max: f.max });
+        fac[k].src.push({ dept: deptName(s), year: s.academic_year, min: f.min, max: f.max, home: str(f.home) });
       });
     });
     // A person listed by several departments may have different Min/Max hours. Nothing is overwritten silently:
@@ -325,6 +349,12 @@
         if (infeasible) errors.push(f.name + ": " + f.conflict.note);
         else warnings.push(f.name + ": " + f.conflict.note);
       }
+    });
+    // The same name with different Home Departments may be two different people. They stay merged (one person, shared hours), but it is reported.
+    Object.keys(fac).forEach(function (k) {
+      var homes = {}, list = [];
+      fac[k].src.forEach(function (x) { var h = norm(x.home); if (h && !homes[h]) { homes[h] = 1; list.push(x.home); } });
+      if (list.length > 1) warnings.push('"' + fac[k].name + '" is listed with different Home Departments (' + list.join(" / ") + "). They are treated as ONE person with shared hours. If they are two different people, give them different names in the workbooks.");
     });
     if (errors.length) return { errors: errors, warnings: warnings };
     function label(name) { return fac[nameKey(name)].name; }
@@ -362,7 +392,7 @@
       p.sections.forEach(function (x) {
         var n = secName(s, x.name); renamed[x.name] = n; room[x.name] = x.room;
         addTo(data.sections, n); addTo(data.rooms, x.room);
-        data.sectionMeta[n] = { dept: deptCode(s), year: s.academic_year };
+        data.sectionMeta[n] = sem ? { dept: deptCode(s), year: s.academic_year, semester: sem } : { dept: deptCode(s), year: s.academic_year };
         if (n !== x.name) warnings.push('Section "' + x.name + '" appears in more than one file, so it is shown as "' + n + '".');
       });
       p.subjects.forEach(function (x) {
@@ -397,7 +427,7 @@
   }
 
   var api = { parseSubmission: parseSubmission, modelFromSheets: modelFromSheets, validateModel: validateModel, modelFromPayload: modelFromPayload,
-              upgradePayload: upgradePayload, buildData: buildData, issueText: issueText, blankRow: blankRow, nameKey: nameKey, yearOf: yearOf, SPEC: SPEC, norm: norm };
+              upgradePayload: upgradePayload, parseSemester: parseSemester, buildData: buildData, issueText: issueText, blankRow: blankRow, nameKey: nameKey, yearOf: yearOf, SPEC: SPEC, norm: norm };
   if (typeof module !== "undefined" && module.exports) module.exports = api; else root.KITS = api;
 
   if (typeof document === "undefined") return;     // stop here when running outside a browser (tests)
@@ -406,6 +436,66 @@
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); };
   var ready = function () { return typeof sb !== "undefined" && sb; };
+  // OPT-04: known Postgres / PostgREST error CODES become plain-language messages. The raw text and the code are kept in KITS_DIAG (script.js).
+  // Not mapped on purpose: P0001 (our own RPC messages are already written for people) and 42883 / PGRST202 ("function not found"), because
+  // the "Accept all" / "Delete" handlers below recognise a missing database function from the original message text.
+  var ERR_FRIENDLY = {
+    "23505": "That record already exists. Refresh the page and check the list.",
+    "23503": "That record is still linked to other data, so the change was refused.",
+    "23502": "A required value is missing.",
+    "23514": "Some data is not in an allowed form. Check the values and try again.",
+    "22P02": "A value has the wrong format.",
+    "42501": "You do not have permission to do that. Sign out and sign in again, or ask the administrator.",
+    "40001": "The database was busy. Please try again.",
+    "40P01": "The database was busy. Please try again.",
+    "55P03": "The database was busy. Please try again.",
+    "57014": "The database took too long to answer. Please try again.",
+    "PGRST301": "Your session has expired. Please sign out and sign in again.",
+    "PGRST303": "Your session has expired. Please sign out and sign in again."
+  };
+  function errMsg(e) {
+    var raw = (e && (e.message || e.error_description || e.details)) || String(e || "Unknown error");
+    var code = e && typeof e === "object" && e.code != null ? String(e.code) : "";
+    if (code && Object.prototype.hasOwnProperty.call(ERR_FRIENDLY, code)) {
+      if (typeof root.kitsIgnore === "function") root.kitsIgnore({ message: "db " + code + ": " + raw });
+      return ERR_FRIENDLY[code];
+    }
+    return raw;
+  }
+
+  // One action at a time per key. The buttons that are enabled inside `scope` are switched off while the action runs and put back
+  // exactly as they were (buttons that were already disabled, such as the locked departments, are never touched).
+  var BUSY = {};
+  async function withBusy(key, scope, fn) {
+    if (BUSY[key]) return;
+    BUSY[key] = true;
+    var held = [], root = scope || null;
+    if (root) {
+      root.setAttribute("aria-busy", "true");
+      root.querySelectorAll("button").forEach(function (b) { if (!b.disabled) { b.disabled = true; held.push(b); } });
+    }
+    try { return await fn(); }
+    catch (e) { throw e; }
+    finally {
+      held.forEach(function (b) { if (b.isConnected) b.disabled = false; });
+      if (root) root.removeAttribute("aria-busy");
+      BUSY[key] = false;
+    }
+  }
+
+  // Size limits. The database refuses a payload over 5,000,000 characters of jsonb text, which is a little longer than compact JSON,
+  // so the website stops at 4,000,000 bytes and an uploaded workbook at 15 MB, before anything is parsed or sent.
+  var MAX_PAYLOAD_BYTES = 4000000, MAX_FILE_BYTES = 15 * 1024 * 1024;
+  function utf8Bytes(text) { return typeof TextEncoder !== "undefined" ? new TextEncoder().encode(text).length : unescape(encodeURIComponent(text)).length; }
+  function mb(n) { return (n / 1048576).toFixed(1) + " MB"; }
+  function payloadProblem(obj) {
+    var n = utf8Bytes(JSON.stringify(obj));
+    return n > MAX_PAYLOAD_BYTES ? "This data is too large to send (" + mb(n) + "; the limit is " + mb(MAX_PAYLOAD_BYTES) + "). Remove unused rows or split it into fewer sections." : "";
+  }
+  async function refreshFaculty() {                      // a reload that fails must never turn a finished save into a "failure"
+    try { await loadVersions(); return ""; }
+    catch (e) { return " The list could not be refreshed (" + errMsg(e) + "). Press F5 to see the latest status."; }
+  }
   function fmt(d) { return d ? new Date(d).toLocaleDateString() : ""; }
   function fmtDT(d) { return d ? new Date(d).toLocaleString() : ""; }
   function msg(elId, text, ok, list) {
@@ -416,7 +506,7 @@
     e.innerHTML = h;
   }
   function latest(arr) { return arr.slice().sort(function (a, b) { return b.version_no - a.version_no; })[0]; }
-  var META = "id,department_id,academic_year,version_no,status,source_filename,submitted_at,submitted_by,review_note,reviewed_at";
+  var META = "id,department_id,academic_year,semester,version_no,status,source_filename,submitted_at,submitted_by,review_note,reviewed_at";
   async function getPayload(id) {
     var r = await sb.from("submission_versions").select("payload").eq("id", id).single();
     if (r.error) throw r.error;
@@ -434,7 +524,7 @@
      ctx = { root, uid, dept, year, mode: 'edit' | 'admin' | 'view', model, verified, open, filename, dirty, issues } */
   function ensureModel(m) { TABLES.forEach(function (t) { if (!Array.isArray(m[t])) m[t] = []; }); return m; }
   function newCtx(root, uid, dept, year, mode, model, filename) {
-    return { root: root, uid: uid, dept: dept, year: year, mode: mode, model: ensureModel(model), verified: {}, open: {}, init: false, filename: filename || "", dirty: false, issues: [], perBlock: {} };
+    return { root: root, uid: uid, dept: dept, year: year, mode: mode, model: ensureModel(model), verified: {}, open: {}, init: false, filename: filename || "", dirty: false, issues: [], perBlock: {}, sem: curSem() };
   }
   function matchSec(m, name) {
     var k = str(name).toUpperCase(); if (!k) return -1;
@@ -524,7 +614,7 @@
     var h = '<datalist id="dl-fac-' + ctx.uid + '">' + m.faculty.filter(function (f) { return str(f.name); }).map(function (f) { return '<option value="' + esc(f.name) + '">'; }).join("") + "</datalist>" +
             '<datalist id="dl-sec-' + ctx.uid + '">' + g.names.map(function (i) { return '<option value="' + esc(m.sections[i].name) + '">'; }).join("") + "</datalist>";
     var title = ctx.mode === "view" ? "Read-only view" : (ctx.mode === "admin" ? "Administrator correction" : "Check your data section by section");
-    h += '<div class="ed-top"><div><h3>' + title + " · Year " + ctx.year + " · " + esc(ctx.dept.name) + '</h3><div class="hint">' + (ctx.filename ? "From: " + esc(ctx.filename) + " · " : "") +
+    h += '<div class="ed-top"><div><h3>' + title + " · Year " + esc(ctx.year) + " · Sem " + esc(ctx.sem) + " · " + esc(ctx.dept.name) + '</h3><div class="hint">' + (ctx.filename ? "From: " + esc(ctx.filename) + " · " : "") +
          (ctx.mode === "edit" ? "Open each section, fix anything in red, then tick it." : (ctx.mode === "admin" ? "Change what is wrong, then press Save corrections." : "Open a section to see its data.")) + "</div></div>" +
          '<div class="ed-top-actions"><button class="btn-gray sm" data-act="expandall">Open all</button><button class="btn-gray sm" data-act="collapseall">Close all</button>' +
          (edit ? '<button class="btn-gray sm" data-act="addsec">+ Add section</button>' : "") +
@@ -582,7 +672,7 @@
   }
 
   function refreshIssues(ctx) {
-    var root = ctx.root, v = validateModel(ctx.model, ctx.dept, ctx.year);
+    var root = ctx.root, v = validateModel(ctx.model, ctx.dept, ctx.year, ctx.sem);
     ctx.issues = v.issues;
     root.querySelectorAll(".bad").forEach(function (e) { e.classList.remove("bad"); });
     root.querySelectorAll("[data-issues]").forEach(function (e) { e.innerHTML = ""; });
@@ -630,7 +720,7 @@
     var ok = n === 0 && names.length > 0 && (ctx.mode !== "edit" || allTicked);
     var btn = root.querySelector(".ed-submit"), hint = root.querySelector(".ed-hint");
     if (btn) btn.disabled = !ok;
-    if (hint) hint.textContent = ok ? "" : (n ? "Fix the problems first." : (names.length ? "Tick every section to enable Submit." : "Add at least one section."));
+    if (hint) hint.textContent = ok ? (v.warnings && v.warnings.length ? "Notice: " + v.warnings.slice(0, 3).join(" ") : "") : (n ? "Fix the problems first." : (names.length ? "Tick every section to enable Submit." : "Add at least one section."));
   }
 
   function rowSection(ctx, t, i) {
@@ -690,6 +780,25 @@
   function inCtx(ctx, el) { return ctx && ctx.root && ctx.root.contains(el); }
 
   /* ====================== Faculty dashboard ("Submissions") ====================== */
+  /* ---- v8 semester context. The value lives in script.js (window.kitsSemester) or the #ctx-semester selector. ---- */
+  var SEM = { epoch: 0 };            // bumped on every semester change / sign-out: answers started earlier are discarded
+  function curSem() {
+    if (typeof root.kitsSemester === "function") { var s = Number(root.kitsSemester()); if (s === 1 || s === 2) return s; }
+    var el = document.getElementById("ctx-semester"), v = el ? parseInt(el.value, 10) : 1;
+    return (v === 1 || v === 2) ? v : 1;
+  }
+  // v8: an answer is stale when the epoch moved OR the selected semester no longer matches the one the request was made for.
+  // script.js changes the semester before it calls portalOnSemesterChange (which bumps the epoch), so the epoch alone leaves a gap.
+  function stale(ep, sm) { return ep !== SEM.epoch || sm !== curSem(); }
+  // Effective-date lock hooks (implemented in script.js; absent = nothing locked). scope: {semester, year|null, action}
+  function lockFor(year, action) {
+    return typeof root.kitsCheckLocks === "function" ? (root.kitsCheckLocks({ semester: curSem(), year: year || null, action: action }) || null) : null;
+  }
+  async function showLock(info) {
+    if (typeof root.kitsShowLockModal === "function") { await root.kitsShowLockModal(info); return; }
+    root.alert("Locked: " + (info.year ? "Year " + info.year + ", " : "") + "Semester " + info.semester + (info.effective_to ? ", until " + info.effective_to : "") + ".");
+  }
+
   var S = { profile: null, depts: [], versions: [], years: 4, ctx: null, target: null, timer: null };
   var isStaff = function () { return S.profile && S.profile.role === "department_staff"; };
   var canAct = function (deptId) { return isStaff() && S.profile.department_id === deptId; };
@@ -697,9 +806,12 @@
   var fbF = function (t, ok, l) { msg("portal-feedback", t, ok, l); };
 
   async function loadVersions() {
-    var r = await sb.from("submission_versions").select(META).order("submitted_at", { ascending: false });
+    var ep = SEM.epoch, sm = curSem();
+    var r = await sb.from("submission_versions").select(META).eq("semester", sm).order("submitted_at", { ascending: false });
     if (r.error) throw r.error;
+    if (stale(ep, sm)) return false;                         // the semester changed (or the user signed out) while this was loading
     S.versions = r.data || [];
+    return true;
   }
   function slot(deptId, y) {
     var all = S.versions.filter(function (v) { return v.department_id === deptId && v.academic_year === y; });
@@ -750,20 +862,21 @@
   }
 
   function rowActions(d, y, allowed) {
-    var at = ' data-d="' + d.id + '" data-y="' + y + '"';
+    var at = ' data-d="' + esc(d.id) + '" data-y="' + esc(y) + '"';
     var lockTitle = ' disabled aria-disabled="true" title="Only this department\'s login can use this button"';
-    var h = '<button class="btn-gray sm" data-act="tpl"' + at + (allowed ? "" : lockTitle) + ">Blank workbook</button>";
+    var h = '<span class="tpl-col"><button class="btn-gray sm" data-act="tpl"' + at + (allowed ? "" : lockTitle) + ">Blank workbook (.xlsx)</button>" +
+            '<button class="btn-gray sm" data-act="tpl-xls"' + at + (allowed ? "" : lockTitle) + ' title="For old computers: Excel 97-2003 format">Blank workbook (.xls)</button></span>';
     if (!allowed) return h + '<button class="btn-blue sm" data-act="upload"' + at + lockTitle + ">Upload</button>";
     var i = info(d.id, y), s = i.s;
     if (s.pending) {
-      h += '<button class="btn-blue sm" disabled title="Waiting for administrator review">Upload</button><button class="btn-gray sm" data-act="viewv" data-id="' + s.pending.id + '"' + at + ">View submitted data</button>";
-      if (s.accepted) h += '<button class="btn-gray sm" data-act="viewv" data-id="' + s.accepted.id + '"' + at + ">View accepted data</button>";
+      h += '<button class="btn-blue sm" disabled title="Waiting for administrator review">Upload</button><button class="btn-gray sm" data-act="viewv" data-id="' + esc(s.pending.id) + '"' + at + ">View submitted data</button>";
+      if (s.accepted) h += '<button class="btn-gray sm" data-act="viewv" data-id="' + esc(s.accepted.id) + '"' + at + ">View accepted data</button>";
       return h;
     }
     h += '<button class="btn-blue sm" data-act="upload"' + at + ">" + (s.accepted ? "Upload replacement" : "Upload") + "</button>";
-    if (s.draft) h += '<button class="btn-green sm" data-act="continue" data-id="' + s.draft.id + '"' + at + '>Continue draft</button><button class="sm danger" data-act="discard"' + at + ">Delete draft</button>";
-    if (s.rejected && !s.accepted) h += '<button class="btn-green sm" data-act="fixrej" data-id="' + s.rejected.id + '"' + at + ">Correct rejected data</button>";
-    if (s.accepted) h += '<button class="btn-gray sm" data-act="viewv" data-id="' + s.accepted.id + '"' + at + '>View accepted data</button><button class="btn-gray sm" data-act="editcur" data-id="' + s.accepted.id + '"' + at + ">Edit (needs approval)</button>";
+    if (s.draft) h += '<button class="btn-green sm" data-act="continue" data-id="' + esc(s.draft.id) + '"' + at + '>Continue draft</button><button class="sm danger" data-act="discard"' + at + ">Delete draft</button>";
+    if (s.rejected && !s.accepted) h += '<button class="btn-green sm" data-act="fixrej" data-id="' + esc(s.rejected.id) + '"' + at + ">Correct rejected data</button>";
+    if (s.accepted) h += '<button class="btn-gray sm" data-act="viewv" data-id="' + esc(s.accepted.id) + '"' + at + '>View accepted data</button><button class="btn-gray sm" data-act="editcur" data-id="' + esc(s.accepted.id) + '"' + at + ">Edit (needs approval)</button>";
     return h;
   }
   function rowStatus(d, y, allowed) {
@@ -779,12 +892,13 @@
     var h = '<div class="dept-card' + (allowed ? "" : " locked") + '"><div class="dept-head"><h3>' + esc(d.name) + '</h3><span class="badge' + (allowed ? " badge-on" : "") + '">' + (allowed ? "YOUR DEPARTMENT" : "LOCKED") + "</span></div>";
     for (var y = 1; y <= S.years; y++) {
       var active = S.ctx && S.ctx.dept.id === d.id && S.ctx.year === y;
-      h += '<div class="year-block' + (active ? " active" : "") + '"><div class="year-row"><div class="yr-label">Year ' + y + '</div><div class="yr-status">' + rowStatus(d, y, allowed) +
+      h += '<div class="year-block' + (active ? " active" : "") + '"><div class="year-row"><div class="yr-label">Year ' + esc(y) + '</div><div class="yr-status">' + rowStatus(d, y, allowed) +
            '</div><div class="yr-actions">' + rowActions(d, y, allowed) + "</div></div>" + (active ? '<div class="inline-editor"></div>' : "") + "</div>";
     }
     return h + "</div>";
   }
   function renderHome() {
+    if (!S.profile) return;                          // signed out while a request was still running
     var mine = S.profile.department_id;
     var list = S.depts.slice().sort(function (a, b) { return ((b.id === mine) - (a.id === mine)) || a.name.localeCompare(b.name); });
     $("portal-grid").innerHTML = list.map(homeCard).join("");
@@ -794,11 +908,12 @@
     }
   }
 
-  function makeTemplate(d, y) {
+  function makeTemplate(d, y, legacy) {
     if (typeof XLSX === "undefined") { fbF("The Excel library did not load. Connect to the internet and refresh the page.", false); return; }
     var wb = XLSX.utils.book_new();
     var guide = [
-      ["KITS Timetable - blank workbook for " + d.name + ", Year " + y],
+      ["KITS Timetable - blank workbook for " + d.name + ", Year " + y + ", Semester " + curSem()],
+      ["Semester must be 1 or 2 and must match the semester selected at the top of the page. It is already filled in."],
       ["Fill the sheets below. Do not rename sheets or change the column headings. Just add rows under the headings."],
       [""],
       ["Settings, Sections, Faculty, Subjects are required. Labs, Activities, Preferences are optional. Put all sections of the year in this one file."],
@@ -815,7 +930,7 @@
     XLSX.utils.book_append_sheet(wb, gs, "Instructions");
     TABLES.forEach(function (k) {
       var spec = SPEC[k], head = Object.keys(spec.cols).map(function (c) { return spec.cols[c]; }), rows = [head];
-      if (k === "settings") rows.push([d.name, String(y), "", "Mon-Sat", 6, 3]);
+      if (k === "settings") rows.push([d.name, String(y), String(curSem()), "Mon-Sat", 6, 3]);
       var ws = XLSX.utils.aoa_to_sheet(rows); ws["!cols"] = head.map(function (h) { return { wch: Math.max(14, h.length + 4) }; });
       XLSX.utils.book_append_sheet(wb, ws, spec.title);
     });
@@ -829,8 +944,10 @@
     ]);
     ex["!cols"] = [{ wch: 110 }];
     XLSX.utils.book_append_sheet(wb, ex, "Example");
-    XLSX.writeFile(wb, "KITS-" + d.code + "-Year" + y + "-blank-workbook.xlsx");
-    fbF("Blank workbook downloaded for " + d.name + ", Year " + y + ".", true);
+    var base = "KITS-" + d.code + "-Year" + y + "-Sem" + curSem() + "-blank-workbook";
+    if (legacy) XLSX.writeFile(wb, base + ".xls", { bookType: "biff8" });        // Excel 97-2003
+    else XLSX.writeFile(wb, base + ".xlsx");
+    fbF("Blank workbook (" + (legacy ? ".xls, Excel 97-2003" : ".xlsx") + ") downloaded for " + d.name + ", Year " + y + ", Semester " + curSem() + ".", true);
   }
 
   function leaveOk() { return !S.ctx || !S.ctx.dirty || confirm("You have changes that are not saved. Leave without saving?"); }
@@ -843,14 +960,19 @@
 
   async function processUpload(file) {
     var t = S.target; if (!t) return;
-    var d = deptById(t.d), y = t.y;
+    var d = deptById(t.d), y = t.y, sm = curSem();
     if (!canAct(d.id)) { fbF("You cannot upload for " + d.name + ".", false); return; }
+    var lk = lockFor(y, "upload"); if (lk) { await showLock(lk); return; }
     if (slot(d.id, y).pending) { fbF("A submission for Year " + y + " is waiting for administrator review. You can upload again after it is accepted or rejected.", false); return; }
     if (typeof XLSX === "undefined") { fbF("The Excel reader did not load. Connect to the internet and refresh the page.", false); return; }
     if (!/\.xlsx?$/i.test(file.name)) { fbF("Please choose the Excel workbook (.xlsx or .xls).", false); return; }
+    if (file.size > MAX_FILE_BYTES) { fbF("This file is " + mb(file.size) + ", which is too large (the limit is " + mb(MAX_FILE_BYTES) + "). Nothing was loaded. Remove unused sheets or rows and try again.", false); return; }
     if (!leaveOk()) return;
     try {
-      var wb = XLSX.read(await file.arrayBuffer(), { type: "array" }), sheets = {};
+      var buf = await file.arrayBuffer();
+      if (sm !== curSem()) { fbF("The semester was changed while the file was loading. Nothing was loaded.", false); return; }
+      if (typeof root.kitsReadWorkbook !== "function") { fbF("The page did not load completely. Refresh the page (Ctrl+F5) and try again.", false); return; }
+      var wb = root.kitsReadWorkbook(buf), sheets = {};          // FIX-09: sheet / row / column / cell limits are enforced here, before any sheet_to_json()
       wb.SheetNames.forEach(function (n) { sheets[n] = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, defval: "" }); });
       var m = modelFromSheets(sheets);
       if (m.errors.length) { fbF("This file cannot be read: " + m.errors.length + " problem(s). Use the blank workbook for this year.", false, m.errors); return; }
@@ -859,6 +981,13 @@
       else if (norm(st.department) !== norm(d.name) && norm(st.department) !== norm(d.code)) { fbF('This workbook is for "' + st.department + '", but you are in ' + d.name + ". Nothing was loaded.", false); return; }
       if (str(st.year) === "") st.year = String(y);
       else if (yearOf(st.year) !== y) { fbF('This workbook is for Year "' + st.year + '", but you pressed Upload on Year ' + y + ". Nothing was loaded.", false); return; }
+      if (str(st.semester) === "") st.semester = String(sm);
+      else {
+        var ps = parseSemester(st.semester);
+        if (ps === null) { fbF('The Semester in this workbook ("' + st.semester + '") must be 1 or 2. Nothing was loaded.', false); return; }
+        if (ps !== sm) { fbF("This workbook is for Semester " + ps + ", but Semester " + sm + " is selected at the top of the page. Switch the semester or use the matching workbook. Nothing was loaded.", false); return; }
+        st.semester = String(ps);
+      }
       if (!str(st.workingDays)) st.workingDays = "Mon-Sat";
       m.model.settings = [st];
       startEditor(d, y, m.model, file.name, "edit");
@@ -867,24 +996,48 @@
   }
 
   async function saveDraft() {
-    var c = S.ctx;
-    var r = await sb.rpc("kits_save_draft", { p_department: c.dept.id, p_year: c.year, p_payload: { draft: true, model: c.model, verified: c.verified, filename: c.filename } });
-    if (r.error) { fbF("Could not save the draft: " + r.error.message, false); return; }
-    c.dirty = false;
-    await loadVersions();
-    fbF("Draft saved. You can leave and continue later; it is not sent to the administrator.", true);
+    var c = S.ctx; if (!c) return;
+    await withBusy("fac:save", $("portal-user"), async function () {
+      var payload = { draft: true, model: c.model, verified: c.verified, filename: c.filename };
+      var big = payloadProblem(payload);
+      if (big) { fbF(big, false); return; }
+      var r;
+      try { r = await sb.rpc("kits_save_draft", { p_department: c.dept.id, p_year: c.year, p_semester: c.sem, p_payload: payload }); } catch (e) { r = { error: e }; }
+      if (r.error) {
+        var more = await refreshFaculty();                 // the status on screen may be out of date (for example a submission is now pending)
+        renderHome();
+        fbF("Could not save the draft: " + errMsg(r.error) + more, false);
+        return;
+      }
+      c.dirty = false;
+      var warn = await refreshFaculty();
+      fbF("Draft saved. You can leave and continue later; it is not sent to the administrator." + warn, true);
+    });
   }
   async function submitEditor() {
-    var c = S.ctx, d = c.dept, v = validateModel(c.model, d, c.year);
-    if (v.issues.length) { fbF("Fix the problems first.", false); refreshIssues(c); return; }
-    var note = (c.root.querySelector(".ed-note").value || "").trim() || null;
-    var r = await sb.rpc("kits_submit", { p_department: d.id, p_year: c.year, p_payload: v.payload, p_filename: c.filename || "edited on the website", p_note: note });
-    if (r.error) { fbF("Submit failed: " + r.error.message, false); await loadVersions(); return; }
-    var y = c.year; S.ctx = null;
-    await loadVersions(); renderHome();
-    fbF(r.data && r.data.replacement
-      ? d.name + " Year " + y + ": the accepted data stays active. Your new data is waiting for administrator approval."
-      : d.name + " Year " + y + " submitted. Waiting for administrator review.", true);
+    if (!S.ctx) return;
+    await withBusy("fac:submit", $("portal-user"), async function () {
+      var c = S.ctx, d = c.dept, v = validateModel(c.model, d, c.year, c.sem);
+      if (v.issues.length) { fbF("Fix the problems first.", false); refreshIssues(c); return; }
+      var big = payloadProblem(v.payload);
+      if (big) { fbF(big, false); return; }
+      var note = (c.root.querySelector(".ed-note").value || "").trim() || null;
+      var r;
+      try { r = await sb.rpc("kits_submit", { p_department: d.id, p_year: c.year, p_semester: c.sem, p_payload: v.payload, p_filename: c.filename || "edited on the website", p_note: note }); } catch (e) { r = { error: e }; }
+      if (r.error) {
+        var more = await refreshFaculty();
+        renderHome();
+        fbF("Submit failed: " + errMsg(r.error) + more, false);
+        return;
+      }
+      var y = c.year; S.ctx = null;
+      var replacement = !!(r.data && r.data.replacement);
+      var warn = await refreshFaculty();
+      renderHome();
+      fbF(replacement
+        ? d.name + " Year " + y + ": the accepted data stays active. Your new data is waiting for administrator approval." + warn
+        : d.name + " Year " + y + " submitted. Waiting for administrator review." + warn, true);
+    });
   }
 
   // Faculty see changes made by the administrator within seconds (and when they return to the tab)
@@ -893,15 +1046,17 @@
     if (!S.profile || document.hidden || !ready()) return;
     try {
       var before = {}; S.versions.forEach(function (v) { before[v.id] = v.status; });
-      await loadVersions();
-      var notes = [];
+      if (await loadVersions() === false) return;                      // semester changed mid-request: ignore this answer
+      var notes = [], ctxChanged = false;
       S.versions.forEach(function (v) {
+        if (S.ctx && v.department_id === S.ctx.dept.id && v.academic_year === S.ctx.year && before[v.id] !== v.status) ctxChanged = true;
         if (before[v.id] && before[v.id] !== v.status) {
           if (v.status === "rejected") notes.push("Year " + v.academic_year + " was REJECTED: " + (v.review_note || "no reason given"));
           if (v.status === "accepted") notes.push("Year " + v.academic_year + " was ACCEPTED.");
         }
       });
-      if (!S.ctx) renderHome();
+      if (!S.ctx || ctxChanged) renderHome();                       // an open editor is redrawn only when its own year changed
+      if (ctxChanged && !notes.length) fbF("The status of Year " + S.ctx.year + " changed while you were editing. Your changes are still here.", false);
       if (S.failed) { S.failed = 0; fbF("Connection restored.", true); }
       if (notes.length) fbF("Update from the administrator: " + notes.join(" · "), notes.join("").indexOf("REJECTED") < 0);
     } catch (e) {
@@ -909,7 +1064,17 @@
       if (S.failed === 2 || S.failed % 30 === 0) fbF(pollProblem(e), false);        // one blip is ignored; a lasting problem is shown
     }
   }
-  function startPolling() { if (S.timer) clearInterval(S.timer); S.timer = setInterval(pollFaculty, 10000); }
+  // OPT-03: 10 s while all is well; after consecutive errors the wait doubles (20, 40, 80 s) up to 2 minutes, and returns to 10 s after one success.
+  function pollDelay() { return typeof root.kitsBackoffMs === "function" ? root.kitsBackoffMs(S.failed || 0, 10000, 120000) : 10000; }
+  function schedulePoll() {
+    if (S.timer) clearTimeout(S.timer);
+    S.timer = setTimeout(async function () {
+      S.timer = null;
+      try { await pollFaculty(); } catch (e) { /* pollFaculty reports its own errors */ }
+      if (S.profile) schedulePoll();                                 // signed out meanwhile: the loop ends here
+    }, pollDelay());
+  }
+  function startPolling() { if (S.timer) clearTimeout(S.timer); S.timer = null; schedulePoll(); }
 
   async function facultyClick(e) {
     var b = e.target.closest("[data-act]");
@@ -918,10 +1083,11 @@
     var did = b.getAttribute("data-d"), y = Number(b.getAttribute("data-y")), d = did ? deptById(did) : null;
     try {
       if (inCtx(S.ctx, b) && editorClick(S.ctx, act, b)) return;
-      if (act === "tpl" && d && canAct(did)) makeTemplate(d, y);
+      if ((act === "tpl" || act === "tpl-xls") && d && canAct(did)) makeTemplate(d, y, act === "tpl-xls");
       else if (act === "upload" && d && canAct(did)) {
         if (slot(did, y).pending) { fbF("Waiting for administrator review. You can upload again after it is accepted or rejected.", false); return; }
         if (!leaveOk()) return;
+        var lk = lockFor(y, "upload"); if (lk) { await showLock(lk); return; }     // no await before the picker opens when nothing is locked
         S.target = { d: did, y: y }; $("portal-file").value = ""; $("portal-file").click();
       }
       else if (act === "continue" && d && canAct(did)) {
@@ -933,9 +1099,13 @@
       }
       else if (act === "discard" && d && canAct(did)) {
         if (!confirm("Delete the saved draft for Year " + y + "? This cannot be undone.")) return;
-        var r = await sb.rpc("kits_discard_draft", { p_department: did, p_year: y });
-        if (r.error) { fbF(r.error.message, false); return; }
-        await loadVersions(); renderHome(); fbF("Draft deleted.", true);
+        await withBusy("fac:discard:" + did + ":" + y, $("portal-user"), async function () {
+          var r;
+          try { r = await sb.rpc("kits_discard_draft", { p_department: did, p_year: y, p_semester: curSem() }); } catch (e2) { r = { error: e2 }; }
+          if (r.error) { var more = await refreshFaculty(); renderHome(); fbF("Could not delete the draft: " + errMsg(r.error) + more, false); return; }
+          var warn = await refreshFaculty(); renderHome();
+          fbF("Draft deleted." + warn, true);
+        });
       }
       else if ((act === "editcur" || act === "fixrej") && d && canAct(did)) {
         if (!leaveOk()) return;
@@ -957,17 +1127,33 @@
 
   async function portalLogin() {
     if (!ready()) { fbF("The cloud is not set up yet. Put the Supabase URL and key in script.js first.", false); return; }
-    var r = await sb.auth.signInWithPassword({ email: $("portal-email").value.trim(), password: $("portal-password").value });
-    if (r.error) { fbF(r.error.message, false); return; }
-    $("portal-password").value = "";
-    try { await loadProfile(); if (S.profile) fbF("Signed in.", true); }
-    catch (e) { await sb.auth.signOut(); fbF(e.message || String(e), false); }
+    await withBusy("fac:login", $("portal-auth"), async function () {
+      var r;
+      try { r = await sb.auth.signInWithPassword({ email: $("portal-email").value.trim(), password: $("portal-password").value }); }
+      catch (e) { fbF("Could not sign in: " + errMsg(e), false); return; }
+      if (r.error) { fbF(r.error.message, false); return; }
+      $("portal-password").value = "";
+      try { await loadProfile(); if (S.profile) fbF("Signed in.", true); }
+      catch (e) { try { await sb.auth.signOut(); } catch (x) { /* already signed out */ } fbF(errMsg(e), false); }
+    });
   }
   function portalReset() {
-    if (S.timer) clearInterval(S.timer);
-    S.timer = null; S.profile = null; S.versions = []; S.ctx = null; S.failed = 0;
+    if (S.timer) clearTimeout(S.timer);
+    S.timer = null; S.profile = null; S.versions = []; S.ctx = null; S.failed = 0; S.target = null; SEM.epoch++;
     $("portal-grid").innerHTML = "";
     $("portal-user").classList.add("hidden"); $("portal-auth").classList.remove("hidden");
+  }
+  // PORT-01: administrator state is cleared when the session ends (script.js goCover() calls this; portalReset() never runs for an admin sign-out
+  // because goCover() has already set kitsMode to null by the time the SIGNED_OUT handler checks it). A.timer === -1 means a refresh is in flight:
+  // it is left alone, because that loop ends itself (and sets A.timer = 0) once isAdminNow() is false.
+  function adminReset() {
+    if (A.timer && A.timer !== -1) clearTimeout(A.timer);
+    if (A.timer !== -1) A.timer = null;
+    A.failed = 0; A.loaded = false; A.depts = []; A.versions = []; A.names = {}; A.ctx = null; A.cur = null; A.modal = null;
+    SEM.epoch++;                                             // an admin request still in flight becomes stale and is never drawn
+    ["adm-table", "adm-editor", "adm-detail-head", "adm-modal-actions", "adm-modal-body", "adm-lock", "adm-feedback"].forEach(function (id) { var e = $(id); if (e) e.innerHTML = ""; });
+    ["adm-detail", "adm-modal"].forEach(function (id) { var e = $(id); if (e) e.classList.add("hidden"); });
+    ["adm-accepted", "adm-pending", "adm-required", "adm-missing"].forEach(function (id) { var e = $(id); if (e) e.textContent = "0"; });
   }
   async function portalLogout() {
     if (!leaveOk()) return;
@@ -986,43 +1172,66 @@
   async function adminLoad() {
     if (!ready()) return;
     if (!isAdminNow()) { fbA("Sign in as administrator on the Admin Login page to see the submitted data.", false); return; }
+    var sm = curSem(), ep = SEM.epoch;
     try {
       var d = await loadDepts(); A.depts = d.depts; A.years = d.years;
-      var v = await sb.from("submission_versions").select(META).neq("status", "draft").order("submitted_at", { ascending: false });
+      var v = await sb.from("submission_versions").select(META).eq("semester", sm).neq("status", "draft").order("submitted_at", { ascending: false });
       if (v.error) throw v.error;
+      if (stale(ep, sm)) return;                                      // semester changed while loading: a newer load owns the screen
       A.versions = v.data || [];
       var u = await sb.from("user_profiles").select("user_id,display_name");
+      if (stale(ep, sm)) return;                                      // the semester can also change during this second request
       A.names = {}; (u.data || []).forEach(function (x) { A.names[x.user_id] = x.display_name; });
       A.loaded = true;
       fillFilters(); renderAdminTable(); await renderAdminStats();
-      if (!A.timer) A.timer = setInterval(function () { if (!document.hidden && isAdminNow() && !(A.ctx && A.ctx.dirty) && !$("page-adminsubs").classList.contains("hidden")) adminRefreshQuiet(); }, 30000);
+      if (u.error) fbA("Loaded, but the names of the people who submitted could not be read (" + errMsg(u.error) + "). The \"Submitted by\" column shows a dash.", false);
+      if (!A.timer) startAdminPolling();
     } catch (e) { fbA("Could not load the submissions: " + (e.message || e), false); }
   }
+  // OPT-03: 30 s normally; doubles after consecutive errors (60, 120, 240 s) up to 5 minutes; one success returns it to 30 s.
+  function startAdminPolling() {
+    if (A.timer && A.timer !== -1) clearTimeout(A.timer);           // never two pending timers
+    var delay = typeof root.kitsBackoffMs === "function" ? root.kitsBackoffMs(A.failed || 0, 30000, 300000) : 30000;
+    A.timer = setTimeout(async function () {
+      A.timer = -1;                                                  // truthy while a refresh runs, so the page loader cannot start a second loop
+      try {
+        if (!document.hidden && isAdminNow() && !(A.ctx && A.ctx.dirty) && !$("page-adminsubs").classList.contains("hidden")) await adminRefreshQuiet();
+      } catch (e) { /* adminRefreshQuiet reports its own errors */ }
+      if (isAdminNow()) startAdminPolling(); else A.timer = 0;      // the loop ends when the administrator signs out
+    }, delay);
+  }
   async function adminRefreshQuiet() {
+    var sm = curSem(), ep = SEM.epoch;
     try {
-      var v = await sb.from("submission_versions").select(META).neq("status", "draft").order("submitted_at", { ascending: false });
+      var v = await sb.from("submission_versions").select(META).eq("semester", sm).neq("status", "draft").order("submitted_at", { ascending: false });
       if (v.error) throw v.error;
+      if (stale(ep, sm)) return false;
       A.versions = v.data || []; renderAdminTable(); await renderAdminStats();
       if (A.failed) { A.failed = 0; fbA("Connection restored.", true); }
+      return true;
     } catch (e) {
       A.failed = (A.failed || 0) + 1;
       if (A.failed === 2 || A.failed % 20 === 0) fbA(pollProblem(e), false);
+      return false;
     }
   }
+  async function reopenQuiet(id) { try { await admOpen(id); return true; } catch (e) { return false; } }
   async function renderAdminStats() {
-    var r = await Promise.all([sb.rpc("kits_submission_totals"), sb.rpc("kits_generation_unlocked")]);
+    var sm = curSem(), ep = SEM.epoch;
+    var r = await Promise.all([sb.rpc("kits_submission_totals", { p_semester: sm }), sb.rpc("kits_generation_unlocked", { p_semester: sm })]);
+    if (stale(ep, sm)) return;
     if (r[0].error) throw r[0].error;
     var t = (r[0].data || [])[0] || { required_count: 0, accepted_count: 0, pending_count: 0, missing_count: 0 };
     $("adm-accepted").textContent = t.accepted_count; $("adm-pending").textContent = t.pending_count;
     $("adm-required").textContent = t.required_count; $("adm-missing").textContent = t.missing_count;
     var open = r[1].data === true, el = $("adm-lock");
     el.className = "portal-lock" + (open ? " ready" : "");
-    el.textContent = open ? "All " + t.required_count + " required submissions are accepted. You can build the full college timetable."
-      : t.accepted_count + " of " + t.required_count + " submissions accepted. Only accepted submissions are used; you can still build from those (you will be warned).";
+    el.textContent = open ? "Semester " + sm + ": all " + t.required_count + " required submissions are accepted. You can build the full college timetable."
+      : "Semester " + sm + ": " + t.accepted_count + " of " + t.required_count + " submissions accepted. Only accepted submissions are used; you can still build from those (you will be warned).";
   }
   function fillFilters() {
     var sel = $("adm-f-dept"), old = sel.value;
-    sel.innerHTML = '<option value="">All departments</option>' + A.depts.map(function (d) { return '<option value="' + d.id + '">' + esc(d.name) + "</option>"; }).join("");
+    sel.innerHTML = '<option value="">All departments</option>' + A.depts.map(function (d) { return '<option value="' + esc(d.id) + '">' + esc(d.name) + "</option>"; }).join("");
     sel.value = old;
   }
   function admRows() {
@@ -1049,9 +1258,9 @@
   // Buttons for one submission (used in the table and in the pop-up lists)
   function admBtns(v) {
     if (!v) return "";
-    var h = '<button class="btn-gray sm" data-act="adm-open" data-id="' + v.id + '">Open</button>';
-    if (v.status === "pending") h += ' <button class="btn-green sm" data-act="adm-accept" data-id="' + v.id + '">Accept</button> <button class="sm danger" data-act="adm-reject" data-id="' + v.id + '">Reject</button>';
-    if (v.status === "pending" || v.status === "accepted" || v.status === "rejected") h += ' <button class="sm danger" data-act="adm-delete" data-id="' + v.id + '">Delete</button>';
+    var h = '<button class="btn-gray sm" data-act="adm-open" data-id="' + esc(v.id) + '">Open</button>';
+    if (v.status === "pending") h += ' <button class="btn-green sm" data-act="adm-accept" data-id="' + esc(v.id) + '">Accept</button> <button class="sm danger" data-act="adm-reject" data-id="' + esc(v.id) + '">Reject</button>';
+    if (v.status === "pending" || v.status === "accepted" || v.status === "rejected") h += ' <button class="sm danger" data-act="adm-delete" data-id="' + esc(v.id) + '">Delete</button>';
     return h;
   }
   // One entry per department and year, for the pop-up lists: kind = accepted | pending | required | missing
@@ -1084,31 +1293,39 @@
       var v = x.v, st = v ? v.status : "none";
       var label = { pending: x.tag ? "Replacement pending" : "Pending", accepted: "Accepted", rejected: "Rejected", none: "Not submitted" }[st];
       var cls = { pending: "st-wait", accepted: "st-ok", rejected: "st-bad", none: "st-none" }[st];
-      h += "<tr><td>" + esc(x.d.name) + "</td><td>" + x.y + "</td><td>" + (v ? esc(fmtDT(v.submitted_at)) : "—") + "</td><td>" + (v ? esc(A.names[v.submitted_by] || "—") : "—") +
-           "</td><td>" + (v ? "v" + v.version_no + " · " + esc(v.source_filename || "") : "—") + '</td><td><span class="st ' + cls + '">' + label + "</span></td><td>" + admBtns(v) + "</td></tr>";
+      h += "<tr><td>" + esc(x.d.name) + "</td><td>" + esc(x.y) + "</td><td>" + (v ? esc(fmtDT(v.submitted_at)) : "—") + "</td><td>" + (v ? esc(A.names[v.submitted_by] || "—") : "—") +
+           "</td><td>" + (v ? "v" + esc(v.version_no) + " · " + esc(v.source_filename || "") : "—") + '</td><td><span class="st ' + cls + '">' + label + "</span></td><td>" + admBtns(v) + "</td></tr>";
     });
     $("adm-modal-body").innerHTML = h + "</table></div>";
   }
   function openModal(kind) { A.modal = kind; renderModal(); $("adm-modal").classList.remove("hidden"); }
   function closeModal() { A.modal = null; $("adm-modal").classList.add("hidden"); }
 
+  var MISSING_RPC = /could not find the function|does not exist|PGRST202/i;
   async function admAcceptAll() {
     if (!isAdminNow()) return;
     if (A.ctx && A.ctx.dirty) { fbA("Save or cancel your corrections first.", false); return; }
-    var list = admSlots("pending");
-    if (!list.length) { fbA("There are no pending submissions to accept.", false); return; }
-    if (!confirm("Accept all " + list.length + " pending submission(s)?\n\nAccepted data is used to build the timetable. A replacement for data that is already accepted will take its place.")) return;
-    // One database call accepts every pending submission or none of them (no half-finished loop in the browser)
-    var r = await sb.rpc("kits_review_all_pending", { p_note: null });
-    if (r.error) {
-      var missing = /could not find the function|does not exist|PGRST202/i.test((r.error.message || "") + (r.error.code || ""));
-      fbA(missing ? "Accept all is not set up in the database yet. Run migration-v6.sql once in Supabase (SQL Editor)." : "Nothing was accepted: " + r.error.message, false);
-      return;
-    }
-    await adminRefreshQuiet();
-    if (A.cur && A.ctx && !A.ctx.dirty) await admOpen(A.cur.id);
-    closeModal();
-    fbA(((r.data && r.data.accepted_count) || 0) + " submission(s) accepted.", true);
+    await withBusy("adm:acceptall", $("page-adminsubs"), async function () {
+      var sm = curSem();
+      await adminRefreshQuiet();                         // the list shown in the question is the list the database will see
+      var list = admSlots("pending");
+      if (!list.length) { fbA("There are no pending submissions to accept.", false); return; }
+      if (!confirm("Accept all " + list.length + " Semester " + sm + " submission(s) that are pending right now?\n\nAccepted data is used to build the timetable. A replacement for data that is already accepted will take its place.")) return;
+      var r;
+      try { r = await sb.rpc("kits_review_all_pending", { p_note: null, p_semester: sm }); } catch (e) { r = { error: e }; }   // all or nothing, in one database call
+      if (r.error) {
+        var missing = MISSING_RPC.test(errMsg(r.error) + (r.error.code || ""));
+        await adminRefreshQuiet();
+        fbA(missing ? "Accept all is not set up in the database yet. Run the latest database migration (function kits_review_all_pending) once in Supabase." : "Nothing was accepted: " + errMsg(r.error), false);
+        return;
+      }
+      var n = (r.data && r.data.accepted_count) || 0;
+      closeModal();
+      var text = n + " submission(s) accepted." + (n !== list.length ? " (" + list.length + " were pending when you confirmed; " + n + " were accepted.)" : "");
+      var ok = await adminRefreshQuiet();
+      if (A.cur && A.ctx && !A.ctx.dirty && !(await reopenQuiet(A.cur.id))) ok = false;
+      fbA(text + (ok ? "" : " The list could not be refreshed; press Refresh."), true);
+    });
   }
   async function admDelete(id) {
     if (!isAdminNow()) return;
@@ -1117,15 +1334,19 @@
     var d = A.depts.filter(function (x) { return x.id === v.department_id; })[0];
     if (!confirm("Delete this submission?\n\n" + (d ? d.name : "") + " · Year " + v.academic_year + " · v" + v.version_no + " (" + v.status + ")\nFile: " + (v.source_filename || "—") +
       "\n\nThe department will be able to upload this year again." + (v.status === "accepted" ? "\nIt will no longer be used to build the timetable." : ""))) return;
-    var r = await sb.rpc("kits_admin_delete_submission", { p_version: id, p_note: null });
-    if (r.error) {
-      var missing = /could not find the function|does not exist|PGRST202/i.test((r.error.message || "") + (r.error.code || ""));
-      fbA(missing ? "Delete is not set up in the database yet. Run migration-v5.sql once in Supabase (SQL Editor)." : "Could not delete: " + r.error.message, false);
-      return;
-    }
-    if (A.cur && A.cur.id === id) { A.ctx = null; A.cur = null; $("adm-detail").classList.add("hidden"); }
-    await adminRefreshQuiet();
-    fbA("Submission deleted.", true);
+    await withBusy("adm:delete:" + id, $("page-adminsubs"), async function () {
+      var r;
+      try { r = await sb.rpc("kits_admin_delete_submission", { p_version: id, p_note: null }); } catch (e) { r = { error: e }; }
+      if (r.error) {
+        var missing = MISSING_RPC.test(errMsg(r.error) + (r.error.code || ""));
+        await adminRefreshQuiet();
+        fbA(missing ? "Delete is not set up in the database yet. Run the latest database migration (function kits_admin_delete_submission) once in Supabase." : "Could not delete: " + errMsg(r.error), false);
+        return;
+      }
+      if (A.cur && A.cur.id === id) { A.ctx = null; A.cur = null; $("adm-detail").classList.add("hidden"); }
+      var ok = await adminRefreshQuiet();
+      fbA("Submission deleted." + (ok ? "" : " The list could not be refreshed; press Refresh."), true);
+    });
   }
 
   function renderAdminTable() {
@@ -1138,8 +1359,8 @@
     rows.forEach(function (r) {
       var v = r.v, label = { pending: "Pending", accepted: "Accepted", rejected: "Rejected", none: "Not submitted" }[r.st], cls = { pending: "st-wait", accepted: "st-ok", rejected: "st-bad", none: "st-none" }[r.st];
       if (r.tag) label = "Replacement pending";
-      h += "<tr" + (A.cur && v && A.cur.id === v.id ? ' class="cur"' : "") + "><td>" + esc(r.d.name) + "</td><td>" + r.y + "</td><td>" + (v ? esc(fmtDT(v.submitted_at)) : "—") + "</td><td>" + (v ? esc(A.names[v.submitted_by] || "—") : "—") +
-           "</td><td>" + (v ? "v" + v.version_no + " · " + esc(v.source_filename || "") : "—") + '</td><td><span class="st ' + cls + '">' + label + "</span>" +
+      h += "<tr" + (A.cur && v && A.cur.id === v.id ? ' class="cur"' : "") + "><td>" + esc(r.d.name) + "</td><td>" + esc(r.y) + "</td><td>" + (v ? esc(fmtDT(v.submitted_at)) : "—") + "</td><td>" + (v ? esc(A.names[v.submitted_by] || "—") : "—") +
+           "</td><td>" + (v ? "v" + esc(v.version_no) + " · " + esc(v.source_filename || "") : "—") + '</td><td><span class="st ' + cls + '">' + label + "</span>" +
            (v && v.status === "rejected" && v.review_note ? '<div class="reason">' + esc(v.review_note) + "</div>" : "") + "</td><td>";
       h += admBtns(v);
       h += "</td></tr>";
@@ -1153,43 +1374,69 @@
     var note = prompt(decision === "rejected" ? "Reason for rejection (required - the department will see it):" : "Optional note for the department:");
     if (note === null) return;
     if (decision === "rejected" && !note.trim()) { fbA("A reason is required to reject.", false); return; }
-    var r = await sb.rpc("kits_review", { p_version: id, p_decision: decision, p_note: note.trim() || null });
-    if (r.error) { fbA(r.error.message, false); return; }
-    await adminRefreshQuiet();
-    if (A.cur && A.cur.id === id) await admOpen(id);
-    fbA("Submission " + decision + ".", true);
+    await withBusy("adm:review:" + id, $("page-adminsubs"), async function () {
+      var r;
+      try { r = await sb.rpc("kits_review", { p_version: id, p_decision: decision, p_note: note.trim() || null }); } catch (e) { r = { error: e }; }
+      if (r.error) {
+        await adminRefreshQuiet();                       // somebody else may have reviewed it already: show the real status
+        if (A.cur && A.cur.id === id) await reopenQuiet(id);
+        fbA("Could not mark it " + decision + ": " + errMsg(r.error), false);
+        return;
+      }
+      var ok = await adminRefreshQuiet();
+      if (A.cur && A.cur.id === id && !(await reopenQuiet(id))) ok = false;
+      fbA("Submission " + decision + "." + (ok ? "" : " The list could not be refreshed; press Refresh."), true);
+    });
   }
   async function admOpen(id) {
     var v = A.versions.filter(function (x) { return x.id === id; })[0]; if (!v) return;
     var d = A.depts.filter(function (x) { return x.id === v.department_id; })[0];
+    if (!d) { fbA("This submission belongs to a department that is missing or no longer active, so it cannot be opened. Press Refresh, or ask the database owner to check the department list.", false); return; }
     var p = await getPayload(id);
-    A.cur = { id: id, status: v.status, deptName: d.name, year: v.academic_year, v: v };
-    A.ctx = newCtx($("adm-editor"), "a", d, v.academic_year, "view", modelFromPayload(p), v.source_filename);
+    A.cur = { id: id, status: v.status, deptName: d.name, year: v.academic_year, sem: v.semester, v: v };
+    A.ctx = newCtx($("adm-editor"), "a", d, v.academic_year, "view", modelFromPayload(p), v.source_filename); A.ctx.sem = Number(v.semester) || curSem();
     renderAdminDetail(); renderAdminTable();
     $("adm-detail").classList.remove("hidden"); $("adm-detail").scrollIntoView({ behavior: "smooth" });
   }
   function renderAdminDetail() {
     var c = A.cur, ctx = A.ctx, v = c.v;
-    var h = '<div class="viewer-head"><div><b>' + esc(c.deptName) + " · Year " + c.year + " · v" + v.version_no + " · " + esc(c.status.toUpperCase()) + "</b>" +
+    var h = '<div class="viewer-head"><div><b>' + esc(c.deptName) + " · Year " + esc(c.year) + " · Sem " + esc(c.sem) + " · v" + esc(v.version_no) + " · " + esc(c.status.toUpperCase()) + "</b>" +
       '<div class="hint">Submitted by ' + esc(A.names[v.submitted_by] || "—") + " on " + esc(fmtDT(v.submitted_at)) + (v.review_note ? " · Note: " + esc(v.review_note) : "") + '</div></div><div class="panel-actions">';
     if (ctx.mode === "view") {
-      if (c.status === "pending") h += '<button class="btn-green sm" data-act="adm-accept" data-id="' + c.id + '">Accept</button><button class="sm danger" data-act="adm-reject" data-id="' + c.id + '">Reject</button>';
+      if (c.status === "pending") h += '<button class="btn-green sm" data-act="adm-accept" data-id="' + esc(c.id) + '">Accept</button><button class="sm danger" data-act="adm-reject" data-id="' + esc(c.id) + '">Reject</button>';
       if (c.status === "pending" || c.status === "accepted") h += '<button class="btn-blue sm" data-act="adm-edit">Edit data</button>';
-      if (c.status === "pending" || c.status === "accepted" || c.status === "rejected") h += '<button class="sm danger" data-act="adm-delete" data-id="' + c.id + '">Delete</button>';
+      if (c.status === "pending" || c.status === "accepted" || c.status === "rejected") h += '<button class="sm danger" data-act="adm-delete" data-id="' + esc(c.id) + '">Delete</button>';
     }
     h += '<button class="btn-gray sm" data-act="adm-close">Close</button></div></div>';
     $("adm-detail-head").innerHTML = h;
     renderEditor(ctx);
   }
   async function admSave() {
-    var ctx = A.ctx, v = validateModel(ctx.model, ctx.dept, ctx.year);
+    var ctx = A.ctx, v = validateModel(ctx.model, ctx.dept, ctx.year, ctx.sem);
     if (v.issues.length) { fbA("Fix the problems first.", false); refreshIssues(ctx); return; }
-    var note = (ctx.root.querySelector(".ed-note").value || "").trim() || null;
-    var r = await sb.rpc("kits_admin_update_submission", { p_version: A.cur.id, p_payload: v.payload, p_note: note });
-    if (r.error) { fbA("Could not save the corrections: " + r.error.message, false); return; }
-    var id = A.cur.id; ctx.dirty = false;
-    await adminRefreshQuiet(); await admOpen(id);
-    fbA("Corrections saved. The department will see the corrected data.", true);
+    var big = payloadProblem(v.payload);
+    if (big) { fbA(big, false); return; }
+    var note = (ctx.root.querySelector(".ed-note").value || "").trim() || null, id = A.cur.id;
+    if (ctx.sem !== curSem() && !confirm("This submission is for Semester " + ctx.sem + ", but the planner is currently on Semester " + curSem() + ".\n\nThe corrections will be saved to the Semester " + ctx.sem + " submission only. Save anyway?")) return;
+    await withBusy("adm:save", $("page-adminsubs"), async function () {
+      var r;
+      try { r = await sb.rpc("kits_admin_update_submission", { p_version: id, p_payload: v.payload, p_note: note }); } catch (e) { r = { error: e }; }
+      if (r.error) {
+        await adminRefreshQuiet();
+        var cur = A.versions.filter(function (x) { return x.id === id; })[0], extra = "";
+        if (!cur || (cur.status !== "pending" && cur.status !== "accepted")) {       // the submission changed under the admin: keep the typing, stop further saves
+          var saveBtn = ctx.root.querySelector('[data-act="adm-save"]');
+          if (saveBtn) saveBtn.disabled = true;
+          extra = " This submission is now " + (cur ? cur.status : "deleted") + ", so the corrections can no longer be saved. They are still on screen.";
+        }
+        fbA("Could not save the corrections: " + errMsg(r.error) + extra, false);
+        return;
+      }
+      ctx.dirty = false;
+      var ok = await adminRefreshQuiet();
+      if (!(await reopenQuiet(id))) ok = false;
+      fbA("Corrections saved. The department will see the corrected data." + (ok ? "" : " The screen could not be refreshed; press Refresh."), true);
+    });
   }
   function admClose() {
     if (A.ctx && A.ctx.dirty && !confirm("You have corrections that are not saved. Close without saving?")) return;
@@ -1218,10 +1465,19 @@
 
   async function buildFromAccepted() {
     if (!isAdminNow()) return;
+    var sm = curSem(), ep = SEM.epoch;
     try {
+      var lk = lockFor(null, "build");
+      for (var tries = 0; lk && lk.loading && tries < 4; tries++) {      // "still loading" is not a lock: give a slow lock refresh a moment before blocking
+        await new Promise(function (ok) { setTimeout(ok, 400); });
+        if (stale(ep, sm)) { fbA("The semester was changed while checking locks. Nothing was built.", false); return; }
+        lk = lockFor(null, "build");
+      }
+      if (lk) { await showLock(lk); return; }
       var depts = A.depts.length ? A.depts : (await loadDepts()).depts;
-      var r = await sb.from("submission_versions").select("department_id,academic_year,version_no,payload").eq("status", "accepted");
+      var r = await sb.from("submission_versions").select("department_id,academic_year,version_no,payload").eq("status", "accepted").eq("semester", sm);
       if (r.error) throw r.error;
+      if (stale(ep, sm)) { fbA("The semester was changed while loading. Nothing was built.", false); return; }
       var newest = {}, dup = 0;                                   // older databases could hold two accepted versions of one year: use the newest only
       (r.data || []).forEach(function (x) {
         var k = x.department_id + "|" + x.academic_year;
@@ -1229,22 +1485,54 @@
         newest[k] = x;
       });
       r.data = Object.keys(newest).map(function (k) { return newest[k]; });
-      var res = buildData(r.data, depts);
-      if (dup) res.warnings = (res.warnings || []).concat([dup + " older accepted version(s) were ignored. Run migration-v6.sql to clean this up for good."]);
+      var res = buildData(r.data, depts, sm);
+      if (dup) res.warnings = (res.warnings || []).concat([dup + " older accepted version(s) were ignored. Run the latest database migration to clean this up for good."]);
       if (res.errors.length) { fbA("Cannot build the timetable yet:", false, res.errors); return; }
       var d = res.data, total = depts.length * (A.years || 4), n = (r.data || []).length;
-      var ok = confirm("Build the timetable from " + n + " accepted submission(s)" + (n < total ? " (only " + n + " of " + total + " are accepted)" : "") +
+      var ok = confirm("Build the Semester " + sm + " timetable from " + n + " accepted submission(s)" + (n < total ? " (only " + n + " of " + total + " are accepted)" : "") +
         "?\n\n" + d.sections.length + " sections, " + d.teachers.length + " faculty.\nThis replaces the data and timetable currently in this browser.");
       if (!ok) return;
-      kitsLoadData(d);
+      if (stale(ep, sm)) { fbA("The semester was changed. Nothing was built.", false); return; }
+      if (!kitsLoadData(d, sm)) { fbA("The timetable was not built: the planner refused the data (see the message above, or a lock is active).", false); return; }
       showPage("generate");
       generate();
       if (res.warnings.length) fbA("Built with notes:", true, res.warnings);
     } catch (e) { fbA("Could not build: " + (e.message || e), false); }
   }
 
-  window.portalLogin = portalLogin; window.portalLogout = portalLogout; window.portalReset = portalReset; window.portalBuild = buildFromAccepted;
+  window.portalLogin = portalLogin; window.portalLogout = portalLogout; window.portalReset = portalReset; window.portalAdminReset = adminReset; window.portalBuild = buildFromAccepted;
   window.portalLoadProfile = loadProfile;   // used by the cover page after a coordinator signs in
+  // v8: called by script.js around a change of the #ctx-semester selector.
+  window.portalCanChangeSemester = function () {
+    // withBusy() keeps its own BUSY map, which script.js cannot see: refuse here while a save, submit, review or delete is in flight.
+    if (Object.keys(BUSY).some(function (k) { return BUSY[k]; })) {
+      var wait = "Wait for the current save or review to finish before switching semester.";
+      fbF(wait, false); fbA(wait, false);
+      return false;
+    }
+    return !((S.ctx && S.ctx.dirty) || (A.ctx && A.ctx.dirty)) || confirm("You have changes that are not saved. Switch semester and discard them?");
+  };
+  window.portalOnSemesterChange = async function () {
+    SEM.epoch++;                                             // every request still in flight becomes stale
+    var ep = SEM.epoch;
+    S.ctx = null; S.target = null; S.versions = [];
+    A.ctx = null; A.cur = null; A.versions = []; A.modal = null;
+    var pf = $("portal-file"), dm = $("adm-modal"), dd = $("adm-detail");
+    if (pf) pf.value = "";
+    if (dm) dm.classList.add("hidden");
+    if (dd) dd.classList.add("hidden");
+    try {
+      if (S.profile) {
+        if (!(await loadVersions())) return;                 // a newer switch owns the screen: never draw this answer or say "Showing"
+        renderHome(); fbF("Showing Semester " + curSem() + ".", true);
+      }
+      if (isAdminNow() && A.loaded) await adminLoad();
+    } catch (e) {
+      if (ep !== SEM.epoch) return;                          // the failed request was already superseded by a newer switch
+      var text = "Could not load Semester " + curSem() + ": " + errMsg(e);
+      if (S.profile) fbF(text, false); else fbA(text, false);
+    }
+  };
   window.portalOnShow = function (name) {
     if (name === "adminsubs") adminLoad();
     else if (name === "submissions" && S.profile) pollFaculty();

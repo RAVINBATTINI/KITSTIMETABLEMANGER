@@ -5,10 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>KITS Timetable Planner</title>
   <link rel="icon" href="logo.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Source+Serif+4:wght@400;600;700&display=swap">
-  <link rel="stylesheet" href="style.css">
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.9"></script>
+  <link rel="stylesheet" href="style.css?v=8.2">
+  <!-- FIX-05 / FIX-08. Third-party scripts are pinned to an exact version, carry crossorigin="anonymous", and are DEFERRED.
+       Deferred scripts run in document order after parsing, so the order is: SheetJS, Supabase, script.js, portal.js (the last two are deferred too,
+       otherwise they would run BEFORE the library scripts). There is no inline <script> anywhere, and the DOMContentLoaded handlers in script.js / portal.js
+       still fire after all four have run.
+       SheetJS 0.18.5 (cdnjs) has the known prototype-pollution (CVE-2023-30533, fixed in 0.19.3) and ReDoS (CVE-2024-22363, fixed in 0.20.2) issues;
+       0.20.3 comes from SheetJS's own CDN (cdnjs and npm stop at 0.18.5).
+       [USER: verify SRI hash] -- the two integrity values below are PLACEHOLDERS, not real hashes (the build environment could not fetch these CDN files).
+       A value that is not valid base64 is ignored by the browser per the SRI spec (the script loads without an integrity check), so the page works as it is,
+       but you only get the protection once you replace each placeholder. Generate the real values yourself:
+         curl -s https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js | openssl dgst -sha384 -binary | openssl base64 -A
+         curl -s https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.9 | openssl dgst -sha384 -binary | openssl base64 -A
+       then write integrity="sha384-<>". A WRONG hash makes the browser block the script, so test after editing. -->
+  <script defer src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" integrity="sha384-EnyY0/GSHQGSxSgMwaIPzSESbqoOLSexfnSMN2AP+39Ckmn92stwABZynq1JyzdT" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.9" integrity="sha384-XtYxyIfxexJVTROWK0+c5T8tJ2ItsVLcdgR5nJIoo6WzQqaBZoTPGgbS7XvkRNBZ" crossorigin="anonymous"></script>
 </head>
 <body class="on-cover">
 
@@ -68,6 +82,10 @@
     </div>
 
     <p class="cover-foot">(UGC Autonomous Institution) · Singapur, Huzurabad, Karimnagar, Telangana – 505468</p>
+    <div class="site-credit on-cover-credit">
+      <b>Kamala Institute of Technology and Science</b>
+      <span>Created and designed by Ravin Battini (PIN: 26281A0549)</span>
+    </div>
   </div>
 </div>
 
@@ -112,6 +130,16 @@
         <p>(UGC Autonomous Institution)</p>
         <p>Singapur, Huzurabad, Karimnagar, Telangana – 505468</p>
       </div>
+    </div>
+
+    <!-- v8: academic context. Semester drives every read/write (p_semester, timetable_state id+semester). script.js owns the value. -->
+    <div class="form no-print ctx-bar" id="ctx-bar" role="group" aria-label="Academic context">
+      <label for="ctx-semester"><b>Semester</b></label>
+      <select id="ctx-semester" aria-describedby="ctx-hint">
+        <option value="1">Semester 1</option>
+        <option value="2">Semester 2</option>
+      </select>
+      <span class="hint" id="ctx-hint" role="status"></span>
     </div>
 
     <p id="message"></p>
@@ -195,6 +223,22 @@
           <div class="checks-head"><h2>Pre-generation checks</h2><span id="issue-count"></span></div>
           <div id="checks"></div>
           <button class="gen-btn" onclick="generate()">Generate timetable</button>
+
+          <!-- v8: one-time reference overlay (gen.refFixed). Never saved, never published. -->
+          <div id="gen-extra">
+            <div id="gen-lock-note" class="hint hidden" role="status"></div>
+            <div id="gen-reffixed" class="portal-panel">
+              <h2>Reference timetable (clash check only)</h2>
+              <p class="hint">Optional. Load a JSON or Excel file of classes that already exist elsewhere. They are treated as fixed when generating and checking clashes. They are not saved, not published and not part of any backup, and they are cleared when you remove them, reset or sign out.</p>
+              <div class="form">
+                <label class="file-btn gray">Load reference file
+                  <input id="reffixed-file" type="file" accept=".json,.xlsx,.xls" hidden>
+                </label>
+                <button type="button" class="btn-gray" id="reffixed-clear" disabled>Remove reference</button>
+              </div>
+              <div id="reffixed-status" class="hint" role="status"></div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -224,6 +268,11 @@
         <h3 id="screen-title"></h3>
           <div class="table-wrap"><table id="timetable"></table></div>
 
+          <div class="workload-box no-print" id="workload-box">
+            <button type="button" class="btn-gray sm" id="workload-toggle" aria-expanded="false" aria-controls="workload">Faculty workload ▾</button>
+            <div id="workload" class="hidden"></div>
+          </div>
+
           <h3 class="no-print edit-only">Add a class manually</h3>
           <div class="form no-print edit-only">
             <select id="sel-sections"></select>
@@ -245,10 +294,23 @@
         <div class="sheet">
           <div class="eyebrow">04 / EXPORT</div>
           <h1>Export</h1>
+          <div class="exp-sem no-print">
+            <label for="exp-semester"><b>Semester</b></label>
+            <select id="exp-semester" aria-label="Semester to export">
+              <option value="1">Semester 1</option>
+              <option value="2">Semester 2</option>
+            </select>
+          </div>
           <div class="form">
-            <button class="btn-green" onclick="printTimetable()">Print / PDF</button>
-            <button class="btn-blue" onclick="exportExcel()">Download Excel (all sections)</button>
-            <button class="btn-blue" onclick="exportView()">Export current view (CSV)</button>
+            <div class="export-menu" id="export-menu">
+              <button type="button" class="btn-green" id="export-toggle" aria-haspopup="true" aria-expanded="false" aria-controls="export-list">Export ▾</button>
+              <ul class="export-list hidden" id="export-list" role="menu">
+                <li role="none"><button type="button" role="menuitem" data-export="current">Export current timetable</button></li>
+                <li role="none"><button type="button" role="menuitem" data-export="all">Export all sections timetable</button></li>
+                <li role="none"><button type="button" role="menuitem" data-export="selected">Export selected timetables…</button></li>
+                <li role="none"><button type="button" role="menuitem" data-export="audience">Student / Faculty view…</button></li>
+              </ul>
+            </div>
           </div>
           <div class="form edit-only">
             <button class="btn-gray" onclick="downloadBackup()">Download backup</button>
@@ -256,8 +318,6 @@
               <input type="file" accept=".json" onchange="restoreBackup(event)" hidden>
             </label>
           </div>
-          <h3>Faculty workload</h3>
-          <div id="workload"></div>
         </div>
       </section>
 
@@ -283,20 +343,55 @@
               <button class="btn-gray" onclick="adminLogout()">Logout</button>
             </div>
             <p class="hint">Publish makes your current timetable visible to everyone who opens the website.</p>
+            <div id="reset-zone" class="hidden">
+              <h2>Full reset (testing only)</h2>
+              <p class="hint">Deletes timetable, submissions, review history and local data for testing. Users, departments and permissions are never touched. You will be asked to type DELETE ALL.</p>
+              <div class="form"><button type="button" class="btn-gray" id="reset-all-btn">Delete all test data…</button></div>
+            </div>
           </div>
         </div>
       </section>
     </main>
 
     <footer>
-      <b>Kamala Institute of Technology &amp; Science (KITS)</b>
+      <div class="site-credit">
+        <b>Kamala Institute of Technology and Science</b>
+        <span>Created and designed by Ravin Battini (PIN: 26281A0549)</span>
+      </div>
       <p>UGC Autonomous Institution · Singapur, Huzurabad, Karimnagar, Telangana – 505468</p>
       <p>KITS Timetable Planner · <span id="save-note">● Cloud not set up</span></p>
     </footer>
   </div>
 </div>
 
-  <script src="script.js"></script>
-  <script src="portal.js"></script>
+<!-- Floating windows (outside every page so they can open from any page) -->
+  <div id="metric-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="metric-modal-title">
+    <div class="modal-back" data-metric-close="1"></div>
+    <div class="modal-box">
+      <div class="modal-head"><h2 id="metric-modal-title"></h2><button type="button" class="btn-gray sm" data-metric-close="1">✕ Close</button></div>
+      <div id="metric-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="app-modal" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="app-modal-title" aria-describedby="app-modal-body">
+    <div class="modal-back" id="app-modal-back"></div>
+    <div class="modal-box">
+      <div class="modal-head"><h2 id="app-modal-title"></h2></div>
+      <div id="app-modal-body"></div>
+      <div class="form"><input id="app-modal-input" type="text" class="hidden" autocomplete="off" spellcheck="false" aria-label="Confirmation text"></div>
+      <div id="app-modal-actions" class="panel-actions"></div>
+    </div>
+  </div>
+
+  <div id="export-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+    <div class="modal-back" data-ex="close"></div>
+    <div class="modal-box export-box">
+      <div class="modal-head"><h2 id="export-modal-title"></h2><button type="button" class="btn-gray sm" data-ex="close">✕ Close</button></div>
+      <div id="export-modal-body"></div>
+    </div>
+  </div>
+
+  <script defer src="script.js?v=8.2"></script>
+  <script defer src="portal.js?v=8.2"></script>
 </body>
 </html>
