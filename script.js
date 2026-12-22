@@ -241,8 +241,8 @@ function toggleSidebar() {
     try { localStorage.setItem("kitsSidebar", collapsed ? "collapsed" : "open"); } catch (e) { kitsIgnore(e); }
     return;
   }
-  document.getElementById("sidebar").classList.toggle("open");
-  document.getElementById("side-shade").classList.toggle("show");
+  document.getElementById("sidebar")?.classList.toggle("open");
+  document.getElementById("side-shade")?.classList.toggle("show");
 }
 try { if (localStorage.getItem("kitsSidebar") === "collapsed") document.body.classList.add("sidebar-collapsed"); } catch (e) { kitsIgnore(e); }
 function closeSidebar() { const s = document.getElementById("sidebar"); if (s) s.classList.remove("open"); const h = document.getElementById("side-shade"); if (h) h.classList.remove("show"); }
@@ -251,7 +251,7 @@ function showPage(name) {
   if (readOnly() && (name === "generate" || name === "adminsubs")) name = "view";
   if (adminActive() && name === "submissions") name = "adminsubs";
   document.querySelectorAll(".page").forEach(p => p.classList.add("hidden"));
-  document.getElementById("page-" + name).classList.remove("hidden");
+  document.getElementById("page-" + name)?.classList.remove("hidden");
   document.querySelectorAll(".side-nav button").forEach(b => b.classList.remove("active"));
   const navBtn = document.getElementById("nav-" + name);
   if (navBtn) navBtn.classList.add("active");
@@ -1666,16 +1666,16 @@ function renderTable() {
   document.getElementById("print-title").textContent = title;
   document.getElementById("screen-title").textContent = title;
 
-  let html = "<tr><th>Day</th>";
+  let html = '<tr><th scope="col">Day</th>';
   for (let p = 1; p <= P; p++) {
-    html += `<th>P${p}</th>`;
-    if (p === L) html += `<th class="lunch">Lunch</th>`;
+    html += `<th scope="col">P${p}</th>`;
+    if (p === L) html += `<th scope="col" class="lunch">Lunch</th>`;
   }
   html += "</tr>";
 
   const at = bucketClasses(field, item);
   days.forEach(function (day) {
-    html += `<tr><th>${day}</th>`;
+    html += `<tr><th scope="row">${day}</th>`;
     for (let p = 0; p < P; p++) {
       const found = at(day, p);
       if (found.length) {
@@ -2077,12 +2077,12 @@ function modeLabel(mode) { return { sections: "Section", teachers: "Faculty", ro
 // A timetable drawn for paper: no buttons, no drag handles
 function staticTableInner(mode, item) {
   const field = fieldOf[mode], L = lunch(), P = periods();
-  let html = "<tr><th>Day</th>";
-  for (let p = 1; p <= P; p++) { html += "<th>P" + p + "</th>"; if (p === L) html += '<th class="lunch">Lunch</th>'; }
+  let html = '<tr><th scope="col">Day</th>';
+  for (let p = 1; p <= P; p++) { html += '<th scope="col">P' + p + "</th>"; if (p === L) html += '<th scope="col" class="lunch">Lunch</th>'; }
   html += "</tr>";
   const at = bucketClasses(field, item);
   days.forEach(function (day) {
-    html += "<tr><th>" + day + "</th>";
+    html += '<tr><th scope="row">' + day + "</th>";
     for (let p = 0; p < P; p++) {
       const found = at(day, p);
       if (found.length) {
@@ -2124,6 +2124,9 @@ function printBatch(mode, items) {
   setTimeout(function () { window.print(); }, 60);
 }
 
+function xlsxSafe(v) {
+  return typeof v === "string" && (CSV_FORMULA_START.test(v) || CSV_FORMULA_START.test(v.trim())) ? "'" + v : v;
+}
 function exportExcelFor(mode, items, filename) {
   if (!items.length) { say("Choose at least one timetable.", false); return; }
   if (typeof XLSX === "undefined") { say("The Excel library did not load. Connect to the internet and refresh the page, or use Print / PDF.", false); return; }
@@ -2138,7 +2141,7 @@ function exportExcelFor(mode, items, filename) {
       }
       rows.push(row);
     });
-    const ws = XLSX.utils.aoa_to_sheet(rows);
+    const ws = XLSX.utils.aoa_to_sheet(rows.map(r => r.map(xlsxSafe)));
     ws["!cols"] = [{ wch: 8 }].concat(Array.from({ length: periods() }, () => ({ wch: 26 })));
     let name = String(it).replace(/[\\\/\?\*\[\]:]/g, "_").slice(0, 31) || "Sheet", n = 1;
     while (used[name.toLowerCase()]) { n++; name = name.slice(0, 28) + "~" + n; }     // sheet names must be unique
@@ -2512,8 +2515,8 @@ function applyRole() {
   document.getElementById("nav-admin").style.display = (cloudConfigured && admin) ? "" : "none";
   const leave = document.getElementById("side-leave");
   if (leave) leave.textContent = kitsMode === "student" ? "← Back to home" : "Sign out";
-  document.getElementById("login-box").classList.toggle("hidden", admin);
-  document.getElementById("admin-tools").classList.toggle("hidden", !admin);
+  document.getElementById("login-box")?.classList.toggle("hidden", admin);
+  document.getElementById("admin-tools")?.classList.toggle("hidden", !admin);
   document.getElementById("admin-status").textContent = admin
     ? "You are logged in as admin. Review department data on the Submitted Data page, then publish the timetable."
     : "Only the admin can publish. Everyone else sees the published timetable.";
@@ -2726,14 +2729,28 @@ function updateCoverCards() {
 
 function coverError(text) { const e = document.getElementById("cover-error"); if (e) e.textContent = text || ""; }
 
+function clearOtpCooldown() {
+  if (otpCooldownTimer) { clearInterval(otpCooldownTimer); otpCooldownTimer = null; }
+  const btn = document.getElementById("otp-resend");
+  if (btn) { btn.disabled = false; btn.textContent = "Resend code"; }
+}
+function clearPendingSignup() {
+  suPending = null;
+  try { sessionStorage.removeItem("kitsPendingSignup"); } catch (e) { kitsIgnore(e); }
+}
+
 function goCover() {
   kitsMode = null; coverWho = null;
   semEpoch++; semSwitching = false; cloudLocks = null; clearRefFixed(false);        // sign-out / back to home ends the session: late answers and the overlay are dropped
+  clearOtpCooldown();
   document.body.classList.add("on-cover");
-  document.getElementById("cover-login").classList.add("hidden");
-  document.getElementById("cover-choose").classList.remove("hidden");
+  document.getElementById("cover-login")?.classList.add("hidden");
+  document.getElementById("cover-choose")?.classList.remove("hidden");
+  coverShowLogin();
   document.getElementById("cover-form").reset();
-  coverError("");
+  const sf = document.getElementById("cover-signup-form"); if (sf) sf.reset();
+  const of = document.getElementById("cover-otp-form"); if (of) of.reset();
+  coverError(""); suError(""); otpError("");
   closeSidebar();
   if (typeof window.portalAdminReset === "function") window.portalAdminReset();     // PORT-01: drop the administrator's lists, names and polling state
   applyRole();
@@ -2784,7 +2801,7 @@ async function coverChoose(who) {
   await kitsRefreshRole();
   const want = who === "admin" ? "college_admin" : "department_staff";
   if (kitsRole === want) {                             // already signed in with the right kind of account
-    const portalReady = !document.getElementById("portal-user").classList.contains("hidden");   // portal.js already loaded this coordinator
+    const portalReady = !document.getElementById("portal-user")?.classList.contains("hidden");   // portal.js already loaded this coordinator
     if (who === "coordinator" && !portalReady && typeof portalLoadProfile === "function") {
       try { await portalLoadProfile(); } catch (e) { await coverSignOutQuiet(); openCoverLogin(who); coverError(e.message || String(e)); return; }
     }
@@ -2803,8 +2820,9 @@ function openCoverLogin(who) {
   document.getElementById("cover-login-note").textContent = admin
     ? "For college administrators. Logins are created by the college administrator."
     : "For department coordinators. Logins are created by the college administrator.";
-  document.getElementById("cover-choose").classList.add("hidden");
-  document.getElementById("cover-login").classList.remove("hidden");
+  coverShowLogin();
+  document.getElementById("cover-choose")?.classList.add("hidden");
+  document.getElementById("cover-login")?.classList.remove("hidden");
   coverError("");
   const pw = document.getElementById("cover-password");
   pw.type = "password"; document.getElementById("cover-pw-toggle").textContent = "Show";
@@ -2812,11 +2830,287 @@ function openCoverLogin(who) {
 }
 
 function coverBack() {
+  const pendEl = document.getElementById("cover-pending");
+  const leavingPending = pendEl && !pendEl.classList.contains("hidden");
   coverWho = null;
-  document.getElementById("cover-login").classList.add("hidden");
-  document.getElementById("cover-choose").classList.remove("hidden");
+  clearOtpCooldown();
+  clearPendingSignup();
+  document.getElementById("cover-login")?.classList.add("hidden");
+  document.getElementById("cover-choose")?.classList.remove("hidden");
+  coverShowLogin();
   document.getElementById("cover-form").reset();
-  coverError("");
+  const sf = document.getElementById("cover-signup-form"); if (sf) sf.reset();
+  const of = document.getElementById("cover-otp-form"); if (of) of.reset();
+  if (leavingPending) { coverSignOutQuiet(); }
+}
+
+// ===== v8.3 Sign-Up, 6-digit Email OTP & Pending Gate =====
+const PENDING_TTL_MS = 30 * 60 * 1000;
+let suPending = null;
+function kitsClearPendingSignup() {
+  clearPendingSignup();
+}
+let otpCooldownTimer = null;
+
+function coverHideAllForms() {
+  ["cover-form", "cover-signup-form", "cover-otp-form", "cover-pending"].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) el.classList.add("hidden");
+  });
+}
+function suError(text) { const e = document.getElementById("su-error"); if (e) e.textContent = text || ""; }
+function otpError(text) { const e = document.getElementById("otp-error"); if (e) e.textContent = text || ""; }
+
+function coverShowLogin() {
+  suLeaveCompleteMode(true);
+  coverHideAllForms();
+  document.getElementById("cover-form")?.classList.remove("hidden");
+  suError(""); otpError(""); coverError("");
+  document.getElementById("cover-login-title").textContent = coverWho === "admin" ? "Administrator sign in" : "Coordinator sign in";
+}
+
+// FIND-07: a signed-in, e-mail-verified person whose request was never saved (tab closed or the save failed after the code was accepted)
+// has NO user_profiles row and NO access_requests row (kits_my_access().state === "none"). They finish the request here, with the session they
+// already have: signUp and verifyOtp are NOT run again. The server still checks the session and email_confirmed_at.
+let suCompleteMode = false;
+function suSetCompleteMode(on) {
+  suCompleteMode = !!on;
+  ["su-email", "su-password"].forEach(function (id) {
+    const inp = document.getElementById(id); if (!inp) return;
+    inp.required = !on;
+    inp.classList.toggle("hidden", on);
+    const lab = document.querySelector('label[for="' + id + '"]'); if (lab) lab.classList.toggle("hidden", on);
+  });
+  const btn = document.getElementById("su-submit");
+  if (btn) btn.textContent = on ? "Submit access request" : "Send 6-digit verification code";
+}
+function suLeaveCompleteMode(signOut) {
+  if (!suCompleteMode) return;
+  suSetCompleteMode(false);
+  if (signOut) coverSignOutQuiet();     // leaving the form without finishing: do not keep a half-registered session open
+}
+async function coverBeginCompleteRequest(email) {
+  const saved = loadSuPending();
+  const same = saved && saved.otpVerified && saved.fullName && String(saved.email || "").toLowerCase() === String(email || "").toLowerCase() &&
+               (saved.role === "admin" || (saved.role === "coordinator" && saved.branchId));
+  if (same) {                                            // the details typed earlier are still stored: finish the request with them
+    const rr = await sb.rpc("kits_register_request", { p_full_name: saved.fullName, p_requested_role: saved.role, p_branch: saved.role === "coordinator" ? saved.branchId : null });
+    if (!rr.error) {
+      const my = await sb.rpc("kits_my_access");
+      if (!my.error && my.data) { clearPendingSignup(); document.getElementById("cover-form").reset(); showCoverPending(my.data); return; }
+    }
+  }
+  coverHideAllForms();
+  document.getElementById("cover-signup-form")?.classList.remove("hidden");
+  document.getElementById("cover-login-title").textContent = "Complete your access request";
+  suSetCompleteMode(true);
+  suError(""); otpError("");
+  document.getElementById("su-role").value = coverWho === "admin" ? "admin" : "coordinator";
+  document.getElementById("su-name").value = saved && saved.fullName ? saved.fullName : "";
+  coverSyncSignupBranch();
+  await coverLoadBranches();
+  document.getElementById("su-name").focus();
+}
+async function coverCompleteRequestSubmit() {
+  const fullName = document.getElementById("su-name").value.trim();
+  const role = document.getElementById("su-role").value;
+  const branchId = role === "coordinator" ? (document.getElementById("su-branch").value || null) : null;
+  if (fullName.length < 2 || /[<>]/.test(fullName)) { suError("Enter your full name (2–80 characters, no < or >)."); return; }
+  if (role === "coordinator" && !branchId) { suError("Select your branch / department."); return; }
+  const btn = document.getElementById("su-submit");
+  btn.disabled = true; btn.textContent = "Saving…"; suError("");
+  try {
+    const rr = await sb.rpc("kits_register_request", { p_full_name: fullName, p_requested_role: role, p_branch: role === "coordinator" ? branchId : null });
+    if (rr.error) { suError(rr.error.message); return; }
+    const my = await sb.rpc("kits_my_access");
+    if (my.error) { suError(my.error.message); return; }
+    clearPendingSignup();
+    suLeaveCompleteMode(false);
+    document.getElementById("cover-form").reset();
+    showCoverPending(my.data);
+  } catch (e) {
+    suError(e.message || String(e));
+  } finally {
+    btn.disabled = false; btn.textContent = suCompleteMode ? "Submit access request" : "Send 6-digit verification code";
+  }
+}
+
+function coverSyncSignupBranch() {
+  const role = document.getElementById("su-role").value;
+  const wrap = document.getElementById("su-branch-wrap");
+  if (wrap) wrap.classList.toggle("hidden", role !== "coordinator");
+}
+
+async function coverLoadBranches() {
+  const sel = document.getElementById("su-branch");
+  if (!sel || !cloudConfigured) return;
+  try {
+    const r = await sb.rpc("kits_list_branches");
+    if (r.error) throw r.error;
+    const rows = r.data || [];
+    sel.innerHTML = rows.length
+      ? '<option value="">Select branch…</option>' + rows.map(b => '<option value="' + escHtml(b.id) + '">' + escHtml(b.name) + ' (' + escHtml(b.code) + ')</option>').join("")
+      : '<option value="">No active branches found</option>';
+  } catch (e) {
+    sel.innerHTML = '<option value="">Could not load branches</option>';
+    suError("Could not load branches: " + kitsErr(e));
+  }
+}
+
+async function coverOpenSignup() {
+  coverHideAllForms();
+  document.getElementById("cover-signup-form")?.classList.remove("hidden");
+  document.getElementById("cover-login-title").textContent = "Request access";
+  suError(""); otpError("");
+  document.getElementById("su-role").value = coverWho === "admin" ? "admin" : "coordinator";
+  coverSyncSignupBranch();
+  await coverLoadBranches();
+  document.getElementById("su-name").focus();
+}
+
+function startOtpCooldown(seconds) {
+  const btn = document.getElementById("otp-resend");
+  if (!btn) return;
+  clearInterval(otpCooldownTimer);
+  let left = seconds;
+  btn.disabled = true; btn.textContent = "Resend in " + left + "s";
+  otpCooldownTimer = setInterval(function () {
+    left--;
+    if (left <= 0) { clearInterval(otpCooldownTimer); otpCooldownTimer = null; btn.disabled = false; btn.textContent = "Resend code"; }
+    else btn.textContent = "Resend in " + left + "s";
+  }, 1000);
+}
+
+function pendingMessageFor(info) {
+  const branch = info && (info.branch_name || info.branch_code) ? (info.branch_name || info.branch_code) : "this branch";
+  if (info && info.state === "revoked") return "Your access has been revoked by a college administrator. Contact the administrator if you need access again.";
+  if (info && info.state === "rejected") return "Your previous access request was rejected. You may submit a new request from Sign up.";
+  if (info && info.requested_role === "admin") return "Email verified. Waiting for existing Admin approval.";
+  if (info && info.has_branch_coordinator) return "Email verified. Waiting for approval from " + branch + " coordinator or Admin.";
+  return "Email verified. No active " + branch + " coordinator found. Waiting for Admin approval.";
+}
+
+function showCoverPending(info) {
+  coverHideAllForms();
+  document.getElementById("cover-login-title").textContent = (info && info.state === "revoked") ? "Access revoked" : "Waiting for approval";
+  document.getElementById("cover-pending-msg").textContent = pendingMessageFor(info);
+  document.getElementById("cover-pending")?.classList.remove("hidden");
+  document.getElementById("cover-choose")?.classList.add("hidden");
+  document.getElementById("cover-login")?.classList.remove("hidden");
+}
+
+async function coverPendingSignOut() {
+  suPending = null;
+  clearPendingSignup();                 // FIND-05: also wipes kitsPendingSignup from sessionStorage at once
+  await coverSignOutQuiet();
+  goCover();
+}
+
+async function coverSignupSubmit(ev) {
+  if (ev) ev.preventDefault();
+  if (!cloudConfigured) { suError("The cloud is not set up yet."); return; }
+  if (suCompleteMode) { await coverCompleteRequestSubmit(); return; }
+  const fullName = document.getElementById("su-name").value.trim();
+  const email = document.getElementById("su-email").value.trim();
+  const password = document.getElementById("su-password").value;
+  const role = document.getElementById("su-role").value;
+  const branchId = role === "coordinator" ? (document.getElementById("su-branch").value || null) : null;
+  if (fullName.length < 2 || /[<>]/.test(fullName)) { suError("Enter your full name (2–80 characters, no < or >)."); return; }
+  if (role === "coordinator" && !branchId) { suError("Select your branch / department."); return; }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { suError("Enter a valid email address."); return; }
+  if (password.length < 6) { suError("Password must be at least 6 characters."); return; }
+  const btn = document.getElementById("su-submit");
+  btn.disabled = true; btn.textContent = "Sending code…"; suError("");
+  try {
+    const r = await sb.auth.signUp({ email: email, password: password, options: { data: { full_name: fullName } } });
+    if (r.error) { suError(r.error.message); return; }
+    // Supabase answers a sign-up for an already confirmed address with a user that has no identities, and sends no code
+    const ids = r.data && r.data.user && r.data.user.identities;
+    if (ids && !ids.length) { suError("This email already has an account. Go back and sign in with its password."); return; }
+    suPending = { email: email, fullName: fullName, role: role, branchId: branchId, otpVerified: false, savedAt: Date.now() };
+    try { sessionStorage.setItem("kitsPendingSignup", JSON.stringify(suPending)); } catch (e) { kitsIgnore(e); }
+    coverHideAllForms();
+    document.getElementById("cover-otp-form")?.classList.remove("hidden");
+    document.getElementById("cover-login-title").textContent = "Verify your email";
+    document.getElementById("otp-note").textContent = "Enter the 6-digit code sent to " + email + ".";
+    document.getElementById("otp-code").value = "";
+    startOtpCooldown(60);
+    document.getElementById("otp-code").focus();
+  } catch (e) {
+    suError(e.message || String(e));
+  } finally {
+    btn.disabled = false; btn.textContent = "Send 6-digit verification code";
+  }
+}
+
+function loadSuPending() {
+  if (!suPending) {
+    try { suPending = JSON.parse(sessionStorage.getItem("kitsPendingSignup") || "null"); } catch (e) { suPending = null; }
+  }
+  if (!suPending || typeof suPending !== "object") return null;
+  if (suPending.savedAt && (Date.now() - Number(suPending.savedAt)) > PENDING_TTL_MS) {
+    clearPendingSignup();
+    return null;
+  }
+  return suPending;
+}
+
+async function coverVerifyOtpSubmit(ev) {
+  if (ev) ev.preventDefault();
+  const pending = loadSuPending();
+  if (!pending || !pending.email) { otpError("Session expired. Go back and submit the sign-up form again."); return; }
+  const btn = document.getElementById("otp-submit");
+  btn.disabled = true; btn.textContent = pending.otpVerified ? "Finishing…" : "Verifying…"; otpError("");
+  try {
+    if (!pending.otpVerified) {
+      const token = document.getElementById("otp-code").value.trim();
+      if (!/^\d{6}$/.test(token)) { otpError("Enter the exact 6-digit code from your email."); return; }
+      const vr = await sb.auth.verifyOtp({ email: pending.email, token: token, type: "email" });
+      if (vr.error) { otpError(vr.error.message); return; }
+      pending.otpVerified = true;
+      try { sessionStorage.setItem("kitsPendingSignup", JSON.stringify(pending)); } catch (e) { kitsIgnore(e); }
+    }
+    if (!pending.fullName) {                 // verification resumed from the sign-in form: no sign-up details are stored
+      const st = await sb.rpc("kits_my_access");
+      if (st.error) { otpError(st.error.message); return; }
+      clearOtpCooldown(); clearPendingSignup();
+      if (st.data.state === "none") await coverBeginCompleteRequest(pending.email);
+      else if (st.data.state === "approved") { await coverSignOutQuiet(); coverShowLogin(); coverError("Email verified. Sign in again."); }
+      else showCoverPending(st.data);
+      return;
+    }
+    const rr = await sb.rpc("kits_register_request", {
+      p_full_name: pending.fullName,
+      p_requested_role: pending.role,
+      p_branch: pending.role === "coordinator" ? pending.branchId : null
+    });
+    if (rr.error) { otpError("Email verified, but saving your request failed: " + rr.error.message + " Press Verify email to retry."); return; }
+    clearOtpCooldown();
+    clearPendingSignup();
+    const my = await sb.rpc("kits_my_access");
+    if (my.error) { otpError(my.error.message); return; }
+    showCoverPending(my.data);
+  } catch (e) {
+    otpError(e.message || String(e));
+  } finally {
+    btn.disabled = false; btn.textContent = "Verify email";
+  }
+}
+
+async function coverResendOtp() {
+  const pending = loadSuPending();
+  if (!pending || !pending.email) { otpError("Go back and submit the sign-up form again."); return; }
+  const btn = document.getElementById("otp-resend");
+  if (btn && btn.disabled) return;
+  if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
+  try {
+    const r = await sb.auth.resend({ type: "signup", email: pending.email });
+    if (r.error) { otpError(r.error.message); if (btn) { btn.disabled = false; btn.textContent = "Resend code"; } return; }
+    otpError(""); startOtpCooldown(60);
+  } catch (e) {
+    otpError(e.message || String(e));
+    if (btn) { btn.disabled = false; btn.textContent = "Resend code"; }
+  }
 }
 
 function coverTogglePw() {
@@ -2824,6 +3118,22 @@ function coverTogglePw() {
   const show = pw.type === "password";
   pw.type = show ? "text" : "password";
   document.getElementById("cover-pw-toggle").textContent = show ? "Hide" : "Show";
+}
+
+// The account exists but its email was never verified: send a fresh code and open the code screen.
+async function coverResumeVerification(email) {
+  const saved = loadSuPending();
+  const same = saved && String(saved.email || "").toLowerCase() === email.toLowerCase();
+  suPending = same ? saved : { email: email, otpVerified: false, savedAt: Date.now() };
+  try { sessionStorage.setItem("kitsPendingSignup", JSON.stringify(suPending)); } catch (e) { kitsIgnore(e); }
+  coverHideAllForms();
+  document.getElementById("cover-otp-form")?.classList.remove("hidden");
+  document.getElementById("cover-login-title").textContent = "Verify your email";
+  document.getElementById("otp-note").textContent = "Your email is not verified yet. Enter the 6-digit code sent to " + email + ".";
+  document.getElementById("otp-code").value = "";
+  otpError("");
+  clearOtpCooldown();
+  await coverResendOtp();
 }
 
 async function coverLoginSubmit(ev) {
@@ -2838,15 +3148,32 @@ async function coverLoginSubmit(ev) {
   btn.disabled = true; btn.textContent = "Signing in…"; coverError("");
   try {
     const res = await sb.auth.signInWithPassword({ email: email, password: password });
-    if (res.error) { coverError(res.error.message); return; }
+    if (res.error) {
+      if (res.error.code === "email_not_confirmed" || /email not confirmed/i.test(res.error.message)) { await coverResumeVerification(email); return; }
+      coverError(res.error.message); return;
+    }
     kitsRole = null; isAdmin = false;                 // never carry the previous person's role over to a new sign-in
     await kitsRefreshRole();
     const want = who === "admin" ? "college_admin" : "department_staff";
     if (kitsRole !== want) {
+      if (!kitsRole && !lastRoleError) {
+        const my = await sb.rpc("kits_my_access");
+        if (!my.error && my.data && ["pending", "revoked", "rejected"].indexOf(my.data.state) >= 0) {
+          document.getElementById("cover-form").reset();
+          showCoverPending(my.data);
+          return;
+        }
+        if (!my.error && my.data && my.data.state === "none") {     // FIND-07: verified, signed in, but no request on file: finish it now
+          document.getElementById("cover-form").reset();
+          await coverBeginCompleteRequest(email);
+          return;
+        }
+      }
       const msg = !kitsRole ? (lastRoleError ? "Could not check this account's role: " + lastRoleError : "This account has no approved role yet. Ask the college administrator.")
         : (who === "admin" ? "This account is not a college administrator. Use Coordinator login instead."
                            : "This is an administrator account. Use Administrator login instead.");
       await coverSignOutQuiet();
+      document.getElementById("cover-form").reset();
       coverError(msg);
       return;
     }

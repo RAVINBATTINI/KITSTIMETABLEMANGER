@@ -2,13 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
+  <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>KITS Timetable Planner</title>
   <link rel="icon" href="logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Source+Serif+4:wght@400;600;700&display=swap">
-  <link rel="stylesheet" href="style.css?v=8.2">
+  <link rel="stylesheet" href="style.css?v=8.5.0">
   <!-- FIX-05 / FIX-08. Third-party scripts are pinned to an exact version, carry crossorigin="anonymous", and are DEFERRED.
        Deferred scripts run in document order after parsing, so the order is: SheetJS, Supabase, script.js, portal.js (the last two are deferred too,
        otherwise they would run BEFORE the library scripts). There is no inline <script> anywhere, and the DOMContentLoaded handlers in script.js / portal.js
@@ -20,10 +21,9 @@
        but you only get the protection once you replace each placeholder. Generate the real values yourself:
          curl -s https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js | openssl dgst -sha384 -binary | openssl base64 -A
          curl -s https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.9 | openssl dgst -sha384 -binary | openssl base64 -A
-       then write integrity="sha384-<>". A WRONG hash makes the browser block the script, so test after editing. -->
+       then write integrity="sha384-<output>". A WRONG hash makes the browser block the script, so test after editing. -->
   <script defer src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" integrity="sha384-EnyY0/GSHQGSxSgMwaIPzSESbqoOLSexfnSMN2AP+39Ckmn92stwABZynq1JyzdT" crossorigin="anonymous"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.9" integrity="sha384-XtYxyIfxexJVTROWK0+c5T8tJ2ItsVLcdgR5nJIoo6WzQqaBZoTPGgbS7XvkRNBZ" crossorigin="anonymous"></script>
-</head>
+ <script defer src="supabase.js"></script>
 <body class="on-cover">
 
 <!-- ===== Cover page: the first thing visitors see ===== -->
@@ -77,8 +77,52 @@
         </div>
         <p id="cover-error" class="cover-error" role="alert"></p>
         <button type="submit" class="cover-submit" id="cover-submit">Sign in</button>
-        <button type="button" class="cover-back" onclick="coverBack()">← Back</button>
+        <div class="cover-links">
+          <button type="button" class="cover-link" onclick="coverOpenSignup()">Request access / Sign up</button>
+          <button type="button" class="cover-back" onclick="coverBack()">← Back</button>
+        </div>
       </form>
+
+      <!-- Step 2b: Self-service sign-up (sends 6-digit email OTP) -->
+      <form id="cover-signup-form" class="hidden" onsubmit="coverSignupSubmit(event)" autocomplete="on">
+        <label for="su-name">Full name</label>
+        <input id="su-name" type="text" minlength="2" maxlength="80" placeholder="Your full name" required>
+        <label for="su-email">Email</label>
+        <input id="su-email" type="email" autocomplete="username" placeholder="name@gmail.com" required>
+        <label for="su-password">Password</label>
+        <input id="su-password" type="password" autocomplete="new-password" minlength="6" placeholder="At least 6 characters" required>
+        <label for="su-role">Requested role</label>
+        <select id="su-role" onchange="coverSyncSignupBranch()">
+          <option value="coordinator">Department Coordinator</option>
+          <option value="admin">College Administrator</option>
+        </select>
+        <div id="su-branch-wrap">
+          <label for="su-branch">Branch / Department</label>
+          <select id="su-branch"><option value="">Loading branches…</option></select>
+        </div>
+        <p id="su-error" class="cover-error" role="alert"></p>
+        <button type="submit" class="cover-submit" id="su-submit">Send 6-digit verification code</button>
+        <button type="button" class="cover-back" onclick="coverShowLogin()">← Back to sign in</button>
+      </form>
+
+      <!-- Step 2c: 6-digit Email OTP verification -->
+      <form id="cover-otp-form" class="hidden" onsubmit="coverVerifyOtpSubmit(event)">
+        <p class="cover-login-note" id="otp-note">Enter the 6-digit code sent to your email.</p>
+        <label for="otp-code">6-digit code</label>
+        <input id="otp-code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="123456" required>
+        <p id="otp-error" class="cover-error" role="alert"></p>
+        <button type="submit" class="cover-submit" id="otp-submit">Verify email</button>
+        <div class="cover-links">
+          <button type="button" class="cover-link" id="otp-resend" onclick="coverResendOtp()">Resend code</button>
+          <button type="button" class="cover-back" onclick="coverBack()">← Back to home</button>
+        </div>
+      </form>
+
+      <!-- Step 2d: Verified but pending / rejected / revoked -->
+      <div id="cover-pending" class="hidden">
+        <p class="cover-pending-msg" id="cover-pending-msg" role="status"></p>
+        <button type="button" class="cover-submit" onclick="coverPendingSignOut()">Sign out</button>
+      </div>
     </div>
 
     <p class="cover-foot">(UGC Autonomous Institution) · Singapur, Huzurabad, Karimnagar, Telangana – 505468</p>
@@ -142,7 +186,7 @@
       <span class="hint" id="ctx-hint" role="status"></span>
     </div>
 
-    <p id="message"></p>
+    <p id="message" role="status" aria-live="polite"></p>
 
     <main>
       <!-- 01 FACULTY: SUBMISSIONS -->
@@ -155,13 +199,18 @@
 
           <div id="portal-auth" class="portal-panel">
             <h2>Faculty sign in</h2>
-            <div class="form"><input id="portal-email" type="email" placeholder="Department email"><input id="portal-password" type="password" placeholder="Password"><button onclick="portalLogin()">Sign in</button></div>
+            <div class="form"><input id="portal-email" aria-label="Department email" type="email" placeholder="Department email"><input id="portal-password" aria-label="Department password" type="password" placeholder="Password"><button onclick="portalLogin()">Sign in</button></div>
             <p class="hint">Logins are created by the college administrator.</p>
           </div>
 
           <div id="portal-user" class="hidden">
             <div class="portal-toolbar"><div><b id="portal-user-label"></b><div class="hint" id="portal-role-label"></div></div><button class="btn-gray" onclick="portalLogout()">Sign out</button></div>
             <div id="portal-feedback" role="status"></div>
+            <div id="coord-access-panel" class="portal-panel hidden">
+              <h2>Pending requests (your branch)</h2>
+              <p class="hint">Approve or reject new coordinator requests for your branch. College administrators can also approve them.</p>
+              <div id="coord-pending-list"></div>
+            </div>
 
             <div id="portal-home">
               <h2>Departments</h2>
@@ -212,6 +261,17 @@
             <div id="adm-modal-body"></div>
           </div>
         </div>
+
+        <div class="sheet wide" id="adm-access-sheet">
+          <div class="eyebrow">ACCESS MANAGEMENT</div>
+          <h2>Accounts &amp; approvals</h2>
+          <p class="hint">Review pending sign-up requests (coordinator requests with an active branch coordinator appear for both that coordinator and admins) and revoke access directly here without opening Supabase.</p>
+          <div id="adm-access-feedback" role="status"></div>
+          <h3>Pending approvals</h3>
+          <div id="adm-pending-list"></div>
+          <h3>Active coordinators &amp; administrators</h3>
+          <div id="adm-active-list"></div>
+        </div>
       </section>
 
       <!-- 02 GENERATE -->
@@ -226,7 +286,6 @@
 
           <!-- v8: one-time reference overlay (gen.refFixed). Never saved, never published. -->
           <div id="gen-extra">
-            <div id="gen-lock-note" class="hint hidden" role="status"></div>
             <div id="gen-reffixed" class="portal-panel">
               <h2>Reference timetable (clash check only)</h2>
               <p class="hint">Optional. Load a JSON or Excel file of classes that already exist elsewhere. They are treated as fixed when generating and checking clashes. They are not saved, not published and not part of any backup, and they are cleared when you remove them, reset or sign out.</p>
@@ -255,12 +314,12 @@
 
           <div class="form">
             <b>View by</b>
-            <select id="view-mode">
+            <select id="view-mode" aria-label="Timetable view type">
               <option value="sections">Section</option>
               <option value="teachers">Faculty</option>
               <option value="rooms">Room</option>
             </select>
-            <select id="view-item"></select>
+            <select id="view-item" aria-label="Timetable to show"></select>
           </div>
 
           <div id="scorecard" class="scorecard no-print"></div>
@@ -275,15 +334,15 @@
 
           <h3 class="no-print edit-only">Add a class manually</h3>
           <div class="form no-print edit-only">
-            <select id="sel-sections"></select>
-            <select id="sel-subjects"></select>
-            <select id="sel-teachers"></select>
-            <select id="sel-rooms"></select>
-            <select id="day">
+            <select id="sel-sections" aria-label="Section"></select>
+            <select id="sel-subjects" aria-label="Subject"></select>
+            <select id="sel-teachers" aria-label="Faculty"></select>
+            <select id="sel-rooms" aria-label="Room"></select>
+            <select id="day" aria-label="Day">
               <option>Mon</option><option>Tue</option><option>Wed</option>
               <option>Thu</option><option>Fri</option><option>Sat</option>
             </select>
-            <select id="period"></select>
+            <select id="period" aria-label="Period"></select>
             <button onclick="addClass()">Add Class</button>
           </div>
         </div>
@@ -330,8 +389,8 @@
 
           <div id="login-box">
             <div class="form">
-              <input id="admin-email" type="email" placeholder="Admin email">
-              <input id="admin-pass" type="password" placeholder="Password" onkeydown="if(event.key==='Enter')adminLogin()">
+              <input id="admin-email" aria-label="Admin email" type="email" placeholder="Admin email">
+              <input id="admin-pass" aria-label="Admin password" type="password" placeholder="Password" onkeydown="if(event.key==='Enter')adminLogin()">
               <button onclick="adminLogin()">Login</button>
             </div>
           </div>
@@ -391,7 +450,7 @@
     </div>
   </div>
 
-  <script defer src="script.js?v=8.2"></script>
-  <script defer src="portal.js?v=8.2"></script>
+  <script defer src="script.js?v=8.5.0"></script>
+  <script defer src="portal.js?v=8.5.0"></script>
 </body>
 </html>

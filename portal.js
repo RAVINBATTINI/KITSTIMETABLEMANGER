@@ -852,13 +852,15 @@
     S.profile = p.data;
     var d = await loadDepts(); S.depts = d.depts; S.years = d.years;
     await loadVersions();
-    $("portal-auth").classList.add("hidden");
-    $("portal-user").classList.remove("hidden");
+    $("portal-auth")?.classList.add("hidden");
+    $("portal-user")?.classList.remove("hidden");
     $("portal-user-label").textContent = S.profile.display_name;
     var mine = deptById(S.profile.department_id);
     $("portal-role-label").textContent = "Department staff - " + (mine ? mine.name : "");
     if (typeof kitsRefreshRole === "function") await kitsRefreshRole();
     S.ctx = null; renderHome(); startPolling();
+    await loadPendingForCoordinator();
+    if (!S.profile) throw new Error(MSG_EXPIRED);                    // FIND-03: the pending-list load ended the session (revoked / expired): do not enter the portal
   }
 
   function rowActions(d, y, allowed) {
@@ -950,6 +952,13 @@
     fbF("Blank workbook (" + (legacy ? ".xls, Excel 97-2003" : ".xlsx") + ") downloaded for " + d.name + ", Year " + y + ", Semester " + curSem() + ".", true);
   }
 
+  function ask(text) { return typeof root.appConfirmText === "function" ? root.appConfirmText(text) : Promise.resolve(confirm(text)); }
+  function askNote(title) {
+    if (typeof root.appModal !== "function") return Promise.resolve(prompt(title));
+    return root.appModal({ title: title, html: "", input: { label: title }, escValue: false,
+      buttons: [{ label: "Cancel", value: false, kind: "gray" }, { label: "OK", value: true, kind: "primary" }] })
+      .then(function (r) { return r.value === true ? r.text : null; });
+  }
   function leaveOk() { return !S.ctx || !S.ctx.dirty || confirm("You have changes that are not saved. Leave without saving?"); }
   function startEditor(d, y, model, filename, mode) {
     S.ctx = newCtx(null, "f", d, y, mode || "edit", model, filename);
@@ -1042,11 +1051,42 @@
 
   // Faculty see changes made by the administrator within seconds (and when they return to the tab)
   function pollProblem(e) { return /jwt|token|session|not authenticated|401/i.test((e && (e.message || e.code)) || "") ? "Your session has expired. Please sign out and sign in again." : "Could not reach the server (" + ((e && e.message) || e) + "). Showing the last data; retrying every few seconds."; }
+  // FIND-03(c): an account that was revoked (or whose session ended) mid-session is signed out cleanly. The database is the authority:
+  // every read already returns nothing for such an account, so the page asks kits_role() instead of trusting an empty list.
+  var MSG_REVOKED = "Your access to the coordinator portal has ended (it was revoked or is no longer approved). Contact the college administrator.";
+  var MSG_EXPIRED = "Your session has expired. Please sign in again.";
+  function isAuthLoss(e) {
+    var code = e && e.code != null ? String(e.code) : "", text = (e && (e.message || e.error_description)) || "";
+    return code === "42501" || code === "PGRST301" || code === "PGRST303" ||
+      /not approved|revoked|waiting for approval|approved account|not authenticated|jwt expired/i.test(text);
+  }
+  function authLossText(e) {
+    var code = e && e.code != null ? String(e.code) : "", text = (e && (e.message || e.error_description)) || "";
+    return (code === "PGRST301" || code === "PGRST303" || /jwt|not authenticated/i.test(text)) ? MSG_EXPIRED : MSG_REVOKED;
+  }
+  async function forceSignOut(why) {
+    if (S.leaving) return;
+    S.leaving = true;
+    try {
+      portalReset();                                                   // stops polling and clears the lists and the access panel
+      if (typeof root.kitsAfterCoordinatorLogout === "function") root.kitsAfterCoordinatorLogout();   // cover page (goCover sets kitsMode = null first, so the generic "signed out" handler stays quiet)
+      if (typeof root.coverError === "function") root.coverError(why);
+      if (ready()) { try { await sb.auth.signOut(); } catch (e2) { if (typeof root.kitsIgnore === "function") root.kitsIgnore(e2); } }
+      if (typeof root.kitsRefreshRole === "function") await root.kitsRefreshRole();
+    } finally { S.leaving = false; }
+  }
   async function pollFaculty() {
     if (!S.profile || document.hidden || !ready()) return;
     try {
       var before = {}; S.versions.forEach(function (v) { before[v.id] = v.status; });
       if (await loadVersions() === false) return;                      // semester changed mid-request: ignore this answer
+      S.pollN = (S.pollN || 0) + 1;
+      if (S.pollN % 6 === 0 || (Object.keys(before).length && !S.versions.length)) {   // about once a minute, and at once if the list suddenly became empty
+        var ep0 = SEM.epoch, rl = await sb.rpc("kits_role");
+        if (!S.profile || ep0 !== SEM.epoch) return;
+        if (rl.error) throw rl.error;
+        if (rl.data !== "department_staff") { await forceSignOut(MSG_REVOKED); return; }
+      }
       var notes = [], ctxChanged = false;
       S.versions.forEach(function (v) {
         if (S.ctx && v.department_id === S.ctx.dept.id && v.academic_year === S.ctx.year && before[v.id] !== v.status) ctxChanged = true;
@@ -1060,6 +1100,8 @@
       if (S.failed) { S.failed = 0; fbF("Connection restored.", true); }
       if (notes.length) fbF("Update from the administrator: " + notes.join(" · "), notes.join("").indexOf("REJECTED") < 0);
     } catch (e) {
+      if (!S.profile) return;
+      if (isAuthLoss(e)) { await forceSignOut(authLossText(e)); return; }       // revoked / session ended: stop retrying, sign out
       S.failed = (S.failed || 0) + 1;
       if (S.failed === 2 || S.failed % 30 === 0) fbF(pollProblem(e), false);        // one blip is ignored; a lasting problem is shown
     }
@@ -1122,6 +1164,7 @@
       else if (act === "save") await saveDraft();
       else if (act === "submit") await submitEditor();
       else if (act === "cancel") { if (!leaveOk()) return; S.ctx = null; renderHome(); }
+      else if (act === "acc-approve" || act === "acc-reject") await handleAccessAction(act, b.getAttribute("data-uid"), b.getAttribute("data-name") || "", true);
     } catch (err) { fbF(err.message || String(err), false); }
   }
 
@@ -1139,9 +1182,12 @@
   }
   function portalReset() {
     if (S.timer) clearTimeout(S.timer);
-    S.timer = null; S.profile = null; S.versions = []; S.ctx = null; S.failed = 0; S.target = null; SEM.epoch++;
+    S.timer = null; S.profile = null; S.versions = []; S.ctx = null; S.failed = 0; S.pollN = 0; S.target = null; SEM.epoch++;
     $("portal-grid").innerHTML = "";
-    $("portal-user").classList.add("hidden"); $("portal-auth").classList.remove("hidden");
+    var cpl = $("coord-pending-list"), cpp = $("coord-access-panel");          // FIND-03(b): the previous coordinator's pending list must never survive a sign-out
+    if (cpl) cpl.innerHTML = "";
+    if (cpp) cpp.classList.add("hidden");
+    $("portal-user")?.classList.add("hidden"); $("portal-auth")?.classList.remove("hidden");
   }
   // PORT-01: administrator state is cleared when the session ends (script.js goCover() calls this; portalReset() never runs for an admin sign-out
   // because goCover() has already set kitsMode to null by the time the SIGNED_OUT handler checks it). A.timer === -1 means a refresh is in flight:
@@ -1151,7 +1197,7 @@
     if (A.timer !== -1) A.timer = null;
     A.failed = 0; A.loaded = false; A.depts = []; A.versions = []; A.names = {}; A.ctx = null; A.cur = null; A.modal = null;
     SEM.epoch++;                                             // an admin request still in flight becomes stale and is never drawn
-    ["adm-table", "adm-editor", "adm-detail-head", "adm-modal-actions", "adm-modal-body", "adm-lock", "adm-feedback"].forEach(function (id) { var e = $(id); if (e) e.innerHTML = ""; });
+    ["adm-table", "adm-editor", "adm-detail-head", "adm-modal-actions", "adm-modal-body", "adm-lock", "adm-feedback", "adm-pending-list", "adm-active-list", "adm-access-feedback"].forEach(function (id) { var e = $(id); if (e) e.innerHTML = ""; });
     ["adm-detail", "adm-modal"].forEach(function (id) { var e = $(id); if (e) e.classList.add("hidden"); });
     ["adm-accepted", "adm-pending", "adm-required", "adm-missing"].forEach(function (id) { var e = $(id); if (e) e.textContent = "0"; });
   }
@@ -1186,6 +1232,7 @@
       fillFilters(); renderAdminTable(); await renderAdminStats();
       if (u.error) fbA("Loaded, but the names of the people who submitted could not be read (" + errMsg(u.error) + "). The \"Submitted by\" column shows a dash.", false);
       if (!A.timer) startAdminPolling();
+      await loadAdminAccess();
     } catch (e) { fbA("Could not load the submissions: " + (e.message || e), false); }
   }
   // OPT-03: 30 s normally; doubles after consecutive errors (60, 120, 240 s) up to 5 minutes; one success returns it to 30 s.
@@ -1195,7 +1242,7 @@
     A.timer = setTimeout(async function () {
       A.timer = -1;                                                  // truthy while a refresh runs, so the page loader cannot start a second loop
       try {
-        if (!document.hidden && isAdminNow() && !(A.ctx && A.ctx.dirty) && !$("page-adminsubs").classList.contains("hidden")) await adminRefreshQuiet();
+        if (!document.hidden && isAdminNow() && !(A.ctx && A.ctx.dirty) && !$("page-adminsubs")?.classList.contains("hidden")) await adminRefreshQuiet();
       } catch (e) { /* adminRefreshQuiet reports its own errors */ }
       if (isAdminNow()) startAdminPolling(); else A.timer = 0;      // the loop ends when the administrator signs out
     }, delay);
@@ -1298,8 +1345,25 @@
     });
     $("adm-modal-body").innerHTML = h + "</table></div>";
   }
-  function openModal(kind) { A.modal = kind; renderModal(); $("adm-modal").classList.remove("hidden"); }
-  function closeModal() { A.modal = null; $("adm-modal").classList.add("hidden"); }
+  function modalItems() {
+    var m = $("adm-modal"); if (!m) return [];
+    return Array.prototype.filter.call(m.querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])'), function (e) { return !e.disabled && e.offsetParent !== null; });
+  }
+  function trapModalTab(e) {
+    if (e.key !== "Tab" || !A.modal) return;
+    var f = modalItems(), app = $("app-modal"); if (!f.length || (app && !app.classList.contains("hidden"))) return;
+    var i = f.indexOf(document.activeElement);
+    if (i < 0 || (e.shiftKey ? i === 0 : i === f.length - 1)) { e.preventDefault(); f[e.shiftKey ? f.length - 1 : 0].focus(); }
+  }
+  function openModal(kind) {
+    A.opener = document.activeElement; A.modal = kind; renderModal(); $("adm-modal")?.classList.remove("hidden");
+    var f = modalItems(); if (f.length) f[0].focus();
+  }
+  function closeModal() {
+    A.modal = null; $("adm-modal")?.classList.add("hidden");
+    if (A.opener && A.opener.isConnected) A.opener.focus();
+    A.opener = null;
+  }
 
   var MISSING_RPC = /could not find the function|does not exist|PGRST202/i;
   async function admAcceptAll() {
@@ -1310,7 +1374,7 @@
       await adminRefreshQuiet();                         // the list shown in the question is the list the database will see
       var list = admSlots("pending");
       if (!list.length) { fbA("There are no pending submissions to accept.", false); return; }
-      if (!confirm("Accept all " + list.length + " Semester " + sm + " submission(s) that are pending right now?\n\nAccepted data is used to build the timetable. A replacement for data that is already accepted will take its place.")) return;
+      if (!await ask("Accept all " + list.length + " Semester " + sm + " submission(s) that are pending right now?\n\nAccepted data is used to build the timetable. A replacement for data that is already accepted will take its place.")) return;
       var r;
       try { r = await sb.rpc("kits_review_all_pending", { p_note: null, p_semester: sm }); } catch (e) { r = { error: e }; }   // all or nothing, in one database call
       if (r.error) {
@@ -1332,7 +1396,7 @@
     var v = A.versions.filter(function (x) { return x.id === id; })[0]; if (!v) return;
     if (A.ctx && A.ctx.dirty && A.cur && A.cur.id === id) { fbA("Save or cancel your corrections first.", false); return; }
     var d = A.depts.filter(function (x) { return x.id === v.department_id; })[0];
-    if (!confirm("Delete this submission?\n\n" + (d ? d.name : "") + " · Year " + v.academic_year + " · v" + v.version_no + " (" + v.status + ")\nFile: " + (v.source_filename || "—") +
+    if (!await ask("Delete this submission?\n\n" + (d ? d.name : "") + " · Year " + v.academic_year + " · v" + v.version_no + " (" + v.status + ")\nFile: " + (v.source_filename || "—") +
       "\n\nThe department will be able to upload this year again." + (v.status === "accepted" ? "\nIt will no longer be used to build the timetable." : ""))) return;
     await withBusy("adm:delete:" + id, $("page-adminsubs"), async function () {
       var r;
@@ -1343,7 +1407,7 @@
         fbA(missing ? "Delete is not set up in the database yet. Run the latest database migration (function kits_admin_delete_submission) once in Supabase." : "Could not delete: " + errMsg(r.error), false);
         return;
       }
-      if (A.cur && A.cur.id === id) { A.ctx = null; A.cur = null; $("adm-detail").classList.add("hidden"); }
+      if (A.cur && A.cur.id === id) { A.ctx = null; A.cur = null; $("adm-detail")?.classList.add("hidden"); }
       var ok = await adminRefreshQuiet();
       fbA("Submission deleted." + (ok ? "" : " The list could not be refreshed; press Refresh."), true);
     });
@@ -1371,7 +1435,7 @@
   async function admReview(id, decision) {
     if (!isAdminNow()) return;
     if (A.ctx && A.ctx.dirty) { fbA("Save or cancel your corrections first.", false); return; }
-    var note = prompt(decision === "rejected" ? "Reason for rejection (required - the department will see it):" : "Optional note for the department:");
+    var note = await askNote(decision === "rejected" ? "Reason for rejection (required - the department will see it):" : "Optional note for the department:");
     if (note === null) return;
     if (decision === "rejected" && !note.trim()) { fbA("A reason is required to reject.", false); return; }
     await withBusy("adm:review:" + id, $("page-adminsubs"), async function () {
@@ -1396,7 +1460,7 @@
     A.cur = { id: id, status: v.status, deptName: d.name, year: v.academic_year, sem: v.semester, v: v };
     A.ctx = newCtx($("adm-editor"), "a", d, v.academic_year, "view", modelFromPayload(p), v.source_filename); A.ctx.sem = Number(v.semester) || curSem();
     renderAdminDetail(); renderAdminTable();
-    $("adm-detail").classList.remove("hidden"); $("adm-detail").scrollIntoView({ behavior: "smooth" });
+    $("adm-detail")?.classList.remove("hidden"); $("adm-detail").scrollIntoView({ behavior: "smooth" });
   }
   function renderAdminDetail() {
     var c = A.cur, ctx = A.ctx, v = c.v;
@@ -1440,7 +1504,7 @@
   }
   function admClose() {
     if (A.ctx && A.ctx.dirty && !confirm("You have corrections that are not saved. Close without saving?")) return;
-    A.ctx = null; A.cur = null; $("adm-detail").classList.add("hidden"); renderAdminTable();
+    A.ctx = null; A.cur = null; $("adm-detail")?.classList.add("hidden"); renderAdminTable();
   }
   async function adminClick(e) {
     var b = e.target.closest("[data-act]");
@@ -1460,6 +1524,7 @@
       else if (act === "adm-save") await admSave();
       else if (act === "adm-close") admClose();
       else if (act === "adm-refresh") { await adminLoad(); fbA("Refreshed.", true); }
+      else if (act === "acc-approve" || act === "acc-reject" || act === "acc-revoke") await handleAccessAction(act, b.getAttribute("data-uid"), b.getAttribute("data-name"), false);
     } catch (err) { fbA(err.message || String(err), false); }
   }
 
@@ -1489,7 +1554,7 @@
       if (dup) res.warnings = (res.warnings || []).concat([dup + " older accepted version(s) were ignored. Run the latest database migration to clean this up for good."]);
       if (res.errors.length) { fbA("Cannot build the timetable yet:", false, res.errors); return; }
       var d = res.data, total = depts.length * (A.years || 4), n = (r.data || []).length;
-      var ok = confirm("Build the Semester " + sm + " timetable from " + n + " accepted submission(s)" + (n < total ? " (only " + n + " of " + total + " are accepted)" : "") +
+      var ok = await ask("Build the Semester " + sm + " timetable from " + n + " accepted submission(s)" + (n < total ? " (only " + n + " of " + total + " are accepted)" : "") +
         "?\n\n" + d.sections.length + " sections, " + d.teachers.length + " faculty.\nThis replaces the data and timetable currently in this browser.");
       if (!ok) return;
       if (stale(ep, sm)) { fbA("The semester was changed. Nothing was built.", false); return; }
@@ -1498,6 +1563,118 @@
       generate();
       if (res.warnings.length) fbA("Built with notes:", true, res.warnings);
     } catch (e) { fbA("Could not build: " + (e.message || e), false); }
+  }
+
+  /* ====================== v8.3 Access & Approval Management ====================== */
+  var fbAcc = function (t, ok) { msg("adm-access-feedback", t, ok); };
+
+  async function loadPendingForCoordinator() {
+    var panel = $("coord-access-panel"), box = $("coord-pending-list");
+    if (!panel || !box || !S.profile || !ready()) return;
+    var ep = SEM.epoch, sm = curSem();
+    try {
+      var r = await sb.rpc("kits_pending_requests");
+      if (stale(ep, sm) || !S.profile) return;                       // FIND-03: sign-out or semester switch while loading: draw nothing
+      if (r.error) throw r.error;
+      var list = r.data || [];
+      panel.classList.toggle("hidden", !list.length);
+      if (!list.length) { box.innerHTML = ""; return; }
+      var h = '<div class="table-wrap"><table class="mini adm-table"><tr><th>Name</th><th>Email</th><th>Requested</th><th>Actions</th></tr>';
+      list.forEach(function (x) {
+        h += "<tr><td>" + esc(x.full_name) + "</td><td>" + esc(x.email) + "</td><td>" + esc(fmtDT(x.requested_at)) +
+          '</td><td><button class="btn-green sm" data-act="acc-approve" data-uid="' + esc(x.user_id) + '">Approve</button> ' +
+          '<button class="sm danger" data-act="acc-reject" data-uid="' + esc(x.user_id) + '" data-name="' + esc(x.full_name) + '">Reject</button></td></tr>';
+      });
+      box.innerHTML = h + "</table></div>";
+    } catch (e) {
+      if (stale(ep, sm) || !S.profile) return;
+      if (isAuthLoss(e)) { await forceSignOut(authLossText(e)); return; }
+      fbF("Could not load branch access requests: " + errMsg(e), false);
+    }
+  }
+
+  async function loadAdminAccess() {
+    var pBox = $("adm-pending-list"), aBox = $("adm-active-list");
+    if (!pBox || !aBox || !isAdminNow() || !ready()) return;
+    var ep = SEM.epoch, sm = curSem();
+    try {
+      var res = await Promise.all([sb.rpc("kits_pending_requests"), sb.rpc("kits_active_members")]);
+      if (stale(ep, sm) || !isAdminNow()) return;                    // FIND-03: signed out or semester switched while loading
+      if (res[0].error) throw res[0].error;
+      if (res[1].error) throw res[1].error;
+      var pend = res[0].data || [], act = res[1].data || [];
+      var ses = await sb.auth.getSession();                         // FIND-08: who is signed in (read from the browser session, no network)
+      if (stale(ep, sm) || !isAdminNow()) return;
+      var myId = ses && ses.data && ses.data.session && ses.data.session.user ? ses.data.session.user.id : null;
+      var adminCount = act.filter(function (m) { return m.role === "college_admin"; }).length;
+
+      var ph = '<div class="table-wrap"><table class="mini adm-table"><tr><th>Name</th><th>Email</th><th>Role</th><th>Branch</th><th>Routing</th><th>Requested</th><th>Actions</th></tr>';
+      if (!pend.length) ph += '<tr><td colspan="7">No pending access requests.</td></tr>';
+      pend.forEach(function (x) {
+        ph += "<tr><td>" + esc(x.full_name) + "</td><td>" + esc(x.email) + "</td><td>" + esc(x.requested_role) + "</td><td>" +
+          esc(x.branch_name ? x.branch_name + " (" + x.branch_code + ")" : "—") + '</td><td><span class="route-tag">' + esc(x.routing) + "</span></td><td>" +
+          esc(fmtDT(x.requested_at)) + '</td><td><button class="btn-green sm" data-act="acc-approve" data-uid="' + esc(x.user_id) + '">Approve</button> ' +
+          '<button class="sm danger" data-act="acc-reject" data-uid="' + esc(x.user_id) + '" data-name="' + esc(x.full_name) + '">Reject</button></td></tr>';
+      });
+      pBox.innerHTML = ph + "</table></div>";
+
+      var ah = '<div class="table-wrap"><table class="mini adm-table"><tr><th>Name</th><th>Email</th><th>Role</th><th>Branch</th><th>Actions</th></tr>';
+      if (!act.length) ah += '<tr><td colspan="5">No active accounts found.</td></tr>';
+      act.forEach(function (x) {
+        var rLabel = x.role === "college_admin" ? "Administrator" : "Coordinator";
+        var why = [];
+        if (myId && x.user_id === myId) why.push("Current session");
+        if (x.role === "college_admin" && adminCount <= 1) why.push("Last active admin");
+        ah += "<tr><td>" + esc(x.display_name) + "</td><td>" + esc(x.email || "—") + "</td><td>" + esc(rLabel) + "</td><td>" +
+          esc(x.branch_name ? x.branch_name + " (" + x.branch_code + ")" : "All / Admin") + '</td><td>' +
+          (why.length ? '<span class="hint">' + esc(why.join(" · ")) + "</span>"
+                      : '<button class="sm danger" data-act="acc-revoke" data-uid="' + esc(x.user_id) + '" data-name="' + esc(x.display_name) + '">Remove / Revoke</button>') + "</td></tr>";
+      });
+      aBox.innerHTML = ah + "</table></div>";
+    } catch (e) {
+      if (stale(ep, sm) || !isAdminNow()) return;
+      fbAcc("Could not load accounts: " + errMsg(e), false);
+    }
+  }
+
+  // FIND-03(d): one access action at a time; the buttons of the list are switched off meanwhile, so a double click cannot send the call twice.
+  async function handleAccessAction(act, uid, name, isCoord) {
+    var scope = isCoord ? $("coord-pending-list") : (act === "acc-revoke" ? $("adm-active-list") : $("adm-pending-list"));
+    return withBusy("access", scope, function () { return doAccessAction(act, uid, name, isCoord); });
+  }
+  async function doAccessAction(act, uid, name, isCoord) {
+    var out = isCoord ? fbF : fbAcc;
+    if (act === "acc-approve") {
+      var r = await sb.rpc("approve_user_request", { target_user_id: uid });
+      if (r.error) { out("Could not approve: " + errMsg(r.error), false); return; }
+      var msgText = (r.data && r.data.outcome === "already_processed") ? "Request was already processed." : "Access approved.";
+      out(msgText, true);
+    } else if (act === "acc-reject") {
+      var note = null;
+      if (typeof root.appModal === "function") {                     // FIND-08: the page's own dialog (prompt() only if it is missing)
+        var dlg = await root.appModal({ title: "Reject access request?", escValue: false,
+          html: "<p>Reject the request from <b>" + esc(name || "this person") + "</b>?</p><p class=\"hint\">The reason is optional. They can send a new request later.</p>",
+          input: { label: "Reason for rejection (optional)", placeholder: "Reason (optional)" },
+          buttons: [{ label: "Cancel", value: false, kind: "gray" }, { label: "Reject request", value: true, kind: "danger", submit: true }] });
+        if (!dlg || dlg.value !== true) return;
+        note = dlg.text || "";
+      } else {
+        note = prompt("Reason for rejection (optional):");
+        if (note === null) return;
+      }
+      var rr = await sb.rpc("reject_user_request", { target_user_id: uid, p_note: note.trim() || null });
+      if (rr.error) { out("Could not reject: " + errMsg(rr.error), false); return; }
+      out((rr.data && rr.data.outcome === "already_processed") ? "Request was already processed." : "Request rejected.", true);
+    } else if (act === "acc-revoke") {
+      var ok = typeof root.appConfirmText === "function"
+        ? await root.appConfirmText("Revoke portal access for " + (name || "this account") + "?\n\nThey will be blocked immediately on their next request.", { title: "Revoke access?", okLabel: "Revoke access", danger: true })
+        : confirm("Revoke portal access for " + (name || "this account") + "?");
+      if (!ok) return;
+      var rv = await sb.rpc("revoke_coordinator_access", { target_user_id: uid });
+      if (rv.error) { out("Could not revoke: " + errMsg(rv.error), false); return; }
+      out("Access revoked.", true);
+    }
+    if (isCoord) await loadPendingForCoordinator(); else await loadAdminAccess();
   }
 
   window.portalLogin = portalLogin; window.portalLogout = portalLogout; window.portalReset = portalReset; window.portalAdminReset = adminReset; window.portalBuild = buildFromAccepted;
@@ -1543,14 +1720,14 @@
     bindEditor($("portal-user"), function () { return S.ctx; });
     $("page-adminsubs").addEventListener("click", adminClick);
     bindEditor($("page-adminsubs"), function () { return A.ctx; });
-    document.addEventListener("keydown", function (e) { if (e.key === "Escape" && A.modal) closeModal(); });
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape" && A.modal) closeModal(); else trapModalTab(e); });
     $("adm-f-dept").addEventListener("change", renderAdminTable);
     $("adm-f-status").addEventListener("change", renderAdminTable);
     $("portal-file").addEventListener("change", function (e) { var f = e.target.files[0]; if (f && S.profile) processUpload(f); });
     $("portal-password").addEventListener("keydown", function (e) { if (e.key === "Enter") portalLogin(); });
     window.addEventListener("beforeunload", function (e) { if ((S.ctx && S.ctx.dirty) || (A.ctx && A.ctx.dirty)) { e.preventDefault(); e.returnValue = ""; } });
     document.addEventListener("visibilitychange", function () { if (!document.hidden) { if (S.profile) pollFaculty(); if (isAdminNow() && A.loaded) adminRefreshQuiet(); } });
-    if (!ready()) { $("portal-setup-note").classList.remove("hidden"); }
+    if (!ready()) { $("portal-setup-note")?.classList.remove("hidden"); }
     // The coordinator's profile is loaded when the Coordinator door is chosen (script.js: coverChoose / coverLoginSubmit).
   });
 })(typeof window !== "undefined" ? window : globalThis);
