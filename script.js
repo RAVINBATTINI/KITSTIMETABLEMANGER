@@ -1,6 +1,6 @@
 // ===== Cloud settings: paste your own two values between the quotes =====
 const SUPABASE_URL = "https://vvcbtryjkggbbaagftew.supabase.co";          // e.g. https://abcdxyz.supabase.co
-const SUPABASE_KEY = "sb_publishable_kXu9daOHiclnKdjNFwv9EQ_1aeVRe_0";      // starts with sb_publishable_  (NEVER the secret key)
+const SUPABASE_KEY = "sb_publishable_kXu9daOHiclnKdjNFwv9EQ_1aeVRe0_";      // starts with sb_publishable_  (NEVER the secret key)
 // =========================================================================
 
 const cloudConfigured = SUPABASE_URL.indexOf("https://") === 0 && SUPABASE_KEY.indexOf("PASTE") !== 0 &&
@@ -1627,7 +1627,13 @@ function fillViewItems() {
   const select = document.getElementById("view-item");
   const old = select.value;
   const list = data[mode];
-  if (list.length === 0) { select.innerHTML = `<option value="">No ${mode} yet</option>`; return; }
+  if (list.length === 0) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = `No ${mode} yet`;
+    select.replaceChildren(option);
+    return;
+  }
   select.innerHTML = list.map(n => `<option>${escHtml(n)}</option>`).join("");
   if (list.includes(old)) select.value = old;
 }
