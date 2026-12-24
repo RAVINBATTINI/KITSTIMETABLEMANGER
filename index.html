@@ -10,6 +10,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Source+Serif+4:wght@400;600;700&display=swap">
   <link rel="stylesheet" href="style.css?v=8.5.0">
+  <link rel="manifest" href="manifest.json">
+<script defer src="pwa.js"></script>
   <!-- FIX-05 / FIX-08. Third-party scripts are pinned to an exact version, carry crossorigin="anonymous", and are DEFERRED.
        Deferred scripts run in document order after parsing, so the order is: SheetJS, Supabase, script.js, portal.js (the last two are deferred too,
        otherwise they would run BEFORE the library scripts). There is no inline <script> anywhere, and the DOMContentLoaded handlers in script.js / portal.js
